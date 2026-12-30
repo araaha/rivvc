@@ -20,16 +20,22 @@ use rivvc::thumb::{Background, Config, DiskCache, Scheduler, Stamp, thumbnail};
 
 // ---- order, save, rename ----
 
+fn entry(meta: &fs::Metadata, name: OsString) -> saved::Entry {
+    saved::Entry {
+        ino: meta.ino(),
+        size: meta.len(),
+        mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+        name,
+    }
+}
+
 /// The image files of a folder in natural order, as the viewer would list them.
 fn listing(folder: &Path) -> Vec<saved::Entry> {
     let mut all: Vec<_> = fs::read_dir(folder)
         .unwrap()
         .map(|e| e.unwrap())
         .filter(|e| !e.file_name().to_str().unwrap().starts_with('.'))
-        .map(|e| saved::Entry {
-            ino: e.metadata().unwrap().ino(),
-            name: e.file_name(),
-        })
+        .map(|e| entry(&e.metadata().unwrap(), e.file_name()))
         .collect();
     all.sort_by(|a, b| natural_cmp(a.name.as_encoded_bytes(), b.name.as_encoded_bytes()));
     all
@@ -46,17 +52,14 @@ fn session(state: &Path, folder: &Path) -> Model {
 fn save(state: &Path, folder: &Path, m: &Model) {
     let files: HashMap<_, _> = listing(folder)
         .into_iter()
-        .map(|e| (e.name, e.ino))
+        .map(|e| (e.name.clone(), e))
         .collect();
     let order: Vec<_> = m
         .full_order()
         .iter()
         .map(|&id| {
             let name = m.name(id).unwrap().to_os_string();
-            saved::Entry {
-                ino: files[&name],
-                name,
-            }
+            files[&name].clone()
         })
         .collect();
     saved::save(state, folder, &order).unwrap();
@@ -264,6 +267,7 @@ fn killed_rename_recovers_with_the_saved_order() {
             rename::Recovery::RolledBack => rolled += 1,
             rename::Recovery::Completed(_) => completed += 1,
             rename::Recovery::Clean => {}
+            rename::Recovery::Missing(files) => panic!("round {round}: {files:?} not found"),
         }
         assert_eq!(listing(&folder).len(), N);
         let now = contents(&folder, &session(&state, &folder));

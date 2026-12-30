@@ -13,6 +13,8 @@ use std::path::Path;
 #[derive(Clone, Copy)]
 pub(super) struct Stat {
     pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: i64,
     mode: libc::mode_t,
 }
 
@@ -38,14 +40,17 @@ fn check(ret: libc::c_long) -> io::Result<()> {
     }
 }
 
-pub(super) struct Dir(File);
+pub(super) struct Dir {
+    file: File,
+    unstable_inodes: bool,
+}
 
 impl Drop for Dir {
     fn drop(&mut self) {
         // Closing alone would leave the lock to a child that has forked but
         // not yet replaced itself.
         // SAFETY: flock only reads the descriptor, which `self` keeps open.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -56,7 +61,16 @@ impl Dir {
             .read(true)
             .custom_flags(libc::O_DIRECTORY)
             .open(path)?;
-        Ok(Dir(file))
+        let unstable_inodes = forced_unstable_inodes() || has_unstable_inodes(&file);
+        Ok(Dir {
+            file,
+            unstable_inodes,
+        })
+    }
+
+    /// Whether a file may have another inode number after a remount.
+    pub fn unstable_inodes(&self) -> bool {
+        self.unstable_inodes
     }
 
     /// Takes the lock held while renaming; `false` if someone else has it. It
@@ -64,7 +78,7 @@ impl Dir {
     pub fn lock(&self) -> io::Result<bool> {
         step()?;
         // SAFETY: flock only reads the descriptor, which `self` keeps open.
-        let ret = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let ret = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         match check(ret.into()) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
@@ -81,7 +95,7 @@ impl Dir {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let ret = unsafe {
             libc::fstatat(
-                self.0.as_raw_fd(),
+                self.file.as_raw_fd(),
                 name.as_ptr(),
                 &mut st,
                 libc::AT_SYMLINK_NOFOLLOW,
@@ -90,6 +104,11 @@ impl Dir {
         match check(ret.into()) {
             Ok(()) => Ok(Some(Stat {
                 ino: st.st_ino,
+                size: st.st_size as u64,
+                mtime_ns: st
+                    .st_mtime
+                    .wrapping_mul(1_000_000_000)
+                    .wrapping_add(st.st_mtime_nsec),
                 mode: st.st_mode,
             })),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -101,7 +120,7 @@ impl Dir {
         let name = cstr(name)?;
         let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: the name is NUL terminated; the mode is used with O_CREAT.
-        let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+        let fd = unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags, 0o600) };
         check(fd.into())?;
         // SAFETY: openat just returned this descriptor and nothing else owns it.
         Ok(unsafe { File::from_raw_fd(fd) })
@@ -113,8 +132,14 @@ impl Dir {
         self.openat(name, libc::O_RDONLY | libc::O_NONBLOCK)
     }
 
-    pub fn create_new(&self, name: &OsStr) -> io::Result<File> {
+    /// Opens to overwrite, without creating or truncating.
+    pub fn open_write(&self, name: &OsStr) -> io::Result<File> {
         step()?;
+        self.openat(name, libc::O_WRONLY | libc::O_NONBLOCK)
+    }
+
+    pub fn create_new(&self, name: &OsStr) -> io::Result<File> {
+        step_alloc()?;
         self.openat(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
     }
 
@@ -122,7 +147,7 @@ impl Dir {
     pub fn rename_noreplace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
         step()?;
         let (c_from, c_to) = (cstr(from)?, cstr(to)?);
-        let fd = self.0.as_raw_fd();
+        let fd = self.file.as_raw_fd();
         let result = if no_renameat2() {
             Err(io::Error::from_raw_os_error(libc::ENOSYS))
         } else {
@@ -155,14 +180,8 @@ impl Dir {
         }
     }
 
-    /// Replaces `to`. Only for rewriting a file of our own.
-    pub fn rename_replace(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
-        step()?;
-        self.renameat(&cstr(from)?, &cstr(to)?)
-    }
-
     fn renameat(&self, from: &CString, to: &CString) -> io::Result<()> {
-        let fd = self.0.as_raw_fd();
+        let fd = self.file.as_raw_fd();
         // SAFETY: both names are NUL terminated and outlive the call.
         check(unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) }.into())
     }
@@ -171,24 +190,46 @@ impl Dir {
         step()?;
         let name = cstr(name)?;
         // SAFETY: the name is NUL terminated and outlives the call.
-        check(unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) }.into())
+        check(unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) }.into())
     }
 
     pub fn sync(&self) -> io::Result<()> {
         step()?;
-        self.0.sync_all()
+        self.file.sync_all()
     }
 
     /// Longest name the filesystem takes.
     pub fn name_max(&self) -> usize {
         // SAFETY: fpathconf only reads the descriptor.
-        let max = unsafe { libc::fpathconf(self.0.as_raw_fd(), libc::_PC_NAME_MAX) };
+        let max = unsafe { libc::fpathconf(self.file.as_raw_fd(), libc::_PC_NAME_MAX) };
         usize::try_from(max).map_or(255, |m| m.min(255))
     }
 }
 
+/// FAT and exFAT make inode numbers up as files are looked up.
+fn has_unstable_inodes(dir: &File) -> bool {
+    const MSDOS: u32 = 0x4d44;
+    const EXFAT: u32 = 0x2011_bab0;
+    // SAFETY: a zeroed statfs is a valid value and fstatfs writes only into it.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let ret = unsafe { libc::fstatfs(dir.as_raw_fd(), &mut st) };
+    ret == 0 && matches!(st.f_type as u32, MSDOS | EXFAT)
+}
+
 #[cfg(not(test))]
 pub(super) fn step() -> io::Result<()> {
+    Ok(())
+}
+
+/// A step that needs free space.
+#[cfg(not(test))]
+pub(super) fn step_alloc() -> io::Result<()> {
+    Ok(())
+}
+
+/// A step that overwrites what is already allocated.
+#[cfg(not(test))]
+pub(super) fn step_in_place() -> io::Result<()> {
     Ok(())
 }
 
@@ -197,8 +238,13 @@ fn no_renameat2() -> bool {
     false
 }
 
+#[cfg(not(test))]
+fn forced_unstable_inodes() -> bool {
+    false
+}
+
 #[cfg(test)]
-pub(super) use fault::{no_renameat2, step};
+pub(super) use fault::{forced_unstable_inodes, no_renameat2, step, step_alloc, step_in_place};
 
 /// Injected failures, per thread.
 #[cfg(test)]
@@ -219,6 +265,12 @@ pub(super) mod fault {
         /// Runs before a step, as another program would.
         pub meddle: Option<(usize, Box<dyn FnOnce()>)>,
         pub no_renameat2: bool,
+        /// From this step on the disk is full and stays so.
+        pub full_from: Option<usize>,
+        /// Overwriting fails too, as it can on copy-on-write filesystems.
+        pub full_in_place: bool,
+        /// Behave as on FAT.
+        pub unstable_inodes: bool,
     }
 
     thread_local! {
@@ -251,6 +303,27 @@ pub(super) mod fault {
             return Err(io::Error::other("injected failure"));
         }
         Ok(())
+    }
+
+    fn full(applies: impl FnOnce(&Plan) -> bool) -> io::Result<()> {
+        step()?;
+        let full = PLAN.with_borrow(|p| p.full_from.is_some_and(|n| p.steps >= n) && applies(p));
+        if full {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        Ok(())
+    }
+
+    pub fn step_alloc() -> io::Result<()> {
+        full(|_| true)
+    }
+
+    pub fn step_in_place() -> io::Result<()> {
+        full(|p| p.full_in_place)
+    }
+
+    pub fn forced_unstable_inodes() -> bool {
+        PLAN.with_borrow(|p| p.unstable_inodes)
     }
 
     pub fn no_renameat2() -> bool {

@@ -2,7 +2,8 @@
 //!
 //! One file per folder, named by a hash of the folder's canonical path: magic,
 //! `u32` length and bytes of that path, `u32` count, per image `u64` inode,
-//! `u32` length and name, and last a `u64` checksum of all of it.
+//! `u64` size, `i64` mtime in nanoseconds, `u32` length and name, and last a
+//! `u64` checksum of all of it.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use super::journal::{fnv1a, take, take_array};
 use crate::files::natural_cmp;
 
-const MAGIC: &[u8] = b"rivvc-order 1\n";
+const MAGIC: &[u8] = b"rivvc-order 2\n";
 const MAX_BYTES: u64 = 64 << 20;
 
 /// An image of a folder.
@@ -23,6 +24,9 @@ const MAX_BYTES: u64 = 64 << 20;
 pub struct Entry {
     /// Of the name itself, not of what a symlink points to.
     pub ino: u64,
+    pub size: u64,
+    /// Modification time in nanoseconds since the epoch.
+    pub mtime_ns: i64,
     pub name: OsString,
 }
 
@@ -68,6 +72,8 @@ pub fn save(state_dir: &Path, folder: &Path, order: &[Entry]) -> io::Result<()> 
     bytes.extend((order.len() as u32).to_le_bytes());
     for entry in order {
         bytes.extend(entry.ino.to_le_bytes());
+        bytes.extend(entry.size.to_le_bytes());
+        bytes.extend(entry.mtime_ns.to_le_bytes());
         put(&mut bytes, &entry.name);
     }
     bytes.extend(fnv1a(&bytes).to_le_bytes());
@@ -144,14 +150,22 @@ fn decode(bytes: &[u8]) -> Option<(PathBuf, Vec<Entry>)> {
     let mut entries = Vec::new();
     for _ in 0..count {
         let ino = u64::from_le_bytes(take_array(&mut input)?);
+        let size = u64::from_le_bytes(take_array(&mut input)?);
+        let mtime_ns = i64::from_le_bytes(take_array(&mut input)?);
         let name = string(&mut input)?;
-        entries.push(Entry { ino, name });
+        entries.push(Entry {
+            ino,
+            size,
+            mtime_ns,
+            name,
+        });
     }
     input.is_empty().then_some((path, entries))
 }
 
-/// Matches saved entries to current files by name and inode, then by inode
-/// (renamed meanwhile), then by name (replaced or copied). Unmatched current
+/// Matches saved entries to current files by name and inode, then by inode,
+/// size and mtime (renamed meanwhile; the inode alone may have been reused),
+/// then by name (replaced or copied). Unmatched current
 /// files follow in their natural order.
 fn reconcile(saved: &[Entry], current: &[Entry]) -> Vec<usize> {
     let by_name: HashMap<&OsStr, usize> = current
@@ -171,15 +185,16 @@ fn reconcile(saved: &[Entry], current: &[Entry]) -> Vec<usize> {
             used[i] = true;
         }
     }
-    let mut by_ino: HashMap<u64, VecDeque<usize>> = HashMap::new();
+    let key = |e: &Entry| (e.ino, e.size, e.mtime_ns);
+    let mut by_ino: HashMap<_, VecDeque<usize>> = HashMap::new();
     for (i, e) in current.iter().enumerate() {
         if !used[i] {
-            by_ino.entry(e.ino).or_default().push_back(i);
+            by_ino.entry(key(e)).or_default().push_back(i);
         }
     }
     for (slot, s) in found.iter_mut().zip(saved) {
         if slot.is_none()
-            && let Some(i) = by_ino.get_mut(&s.ino).and_then(VecDeque::pop_front)
+            && let Some(i) = by_ino.get_mut(&key(s)).and_then(VecDeque::pop_front)
         {
             *slot = Some(i);
             used[i] = true;
@@ -207,6 +222,8 @@ mod tests {
     fn entry(ino: u64, name: &[u8]) -> Entry {
         Entry {
             ino,
+            size: ino * 10,
+            mtime_ns: ino as i64,
             name: OsString::from_vec(name.to_vec()),
         }
     }
@@ -317,6 +334,39 @@ mod tests {
         let saved = [entry(1, b"b"), entry(2, b"a")];
         let current = [entry(10, b"a"), entry(11, b"b")];
         assert_eq!(reconcile(&saved, &current), [1, 0]);
+    }
+
+    #[test]
+    fn a_reused_inode_does_not_take_a_place() {
+        let saved = [entry(2, b"b"), entry(1, b"a")];
+        // `a` was deleted and its inode went to a new file.
+        for reused in [
+            Entry {
+                size: 0,
+                ..entry(1, b"0")
+            },
+            Entry {
+                mtime_ns: 0,
+                ..entry(1, b"0")
+            },
+        ] {
+            let current = [reused, entry(2, b"b")];
+            assert_eq!(reconcile(&saved, &current), [1, 0]);
+        }
+    }
+
+    #[test]
+    fn another_version_means_natural_order() {
+        let t = Temp::new("version");
+        let natural = [entry(1, b"a"), entry(2, b"b")];
+        let swapped = [natural[1].clone(), natural[0].clone()];
+        save(&t.state(), &t.folder(), &swapped).unwrap();
+        let mut old = fs::read(t.file()).unwrap();
+        old.truncate(old.len() - 8);
+        old[MAGIC.len() - 2] = b'1';
+        old.extend(fnv1a(&old).to_le_bytes());
+        fs::write(t.file(), old).unwrap();
+        assert_eq!(load(&t.state(), &t.folder(), &natural), None);
     }
 
     #[test]

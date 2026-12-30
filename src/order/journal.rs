@@ -1,8 +1,14 @@
 //! The record of a running rename, kept in the directory being renamed.
 //!
-//! Layout, integers little endian: magic, `u32` count, then per file `u8`
-//! phase, `u64` inode and the source, temporary and target names (each a `u16`
-//! length and bytes); last a `u64` checksum of all of it.
+//! Layout, integers little endian: magic, `u32` count, then per file `u64`
+//! inode, `u64` size, `i64` mtime in nanoseconds and the source, temporary and
+//! target names (each a `u16` length and bytes), and a `u64` checksum of all of
+//! that. Then two slots for the phases, each starting a block of its own: `u64`
+//! sequence number, per file `u8` phase, `u64` checksum of both.
+//!
+//! The intact slot with the higher sequence number counts. A change of phases
+//! overwrites the other one in place, so that it needs no new space on a full
+//! disk and a torn write leaves the old phases.
 //!
 //! Phase 1: the file is at its temporary name, else at its source name.
 //! Phase 2: the file is at its temporary name, else at its target name.
@@ -14,17 +20,20 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileExt, MetadataExt};
 
-use super::dir::{Dir, step};
+use super::dir::{Dir, step, step_alloc, step_in_place};
 
 pub(super) const NAME: &str = ".rivvc-rename.journal";
 const NEW_NAME: &str = ".rivvc-rename.journal.tmp";
-const MAGIC: &[u8] = b"rivvc-rename 1\n";
+const MAGIC: &[u8] = b"rivvc-rename 2\n";
 const TEMP_PREFIX: &str = ".rivvc-tmp-";
 /// Names starting with this are ours and are never renamed.
 const RESERVED: &[u8] = b".rivvc-";
 pub(super) const MAX_FILES: usize = 100_000;
 const MAX_BYTES: u64 = 64 << 20;
+/// The slots do not share blocks, so that writing one cannot damage the other.
+const BLOCK: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Phase {
@@ -36,6 +45,8 @@ pub(super) enum Phase {
 pub(super) struct Entry {
     pub phase: Phase,
     pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: i64,
     pub from: OsString,
     pub temp: OsString,
     pub to: OsString,
@@ -43,8 +54,15 @@ pub(super) struct Entry {
 
 pub(super) struct Journal {
     pub entries: Vec<Entry>,
-    /// Inode of the journal file, so that only our own is replaced or removed.
+    /// Inode of the journal file, so that only our own is written or removed.
     file: u64,
+    /// The slot that counts, its sequence number and its phases.
+    slot: usize,
+    seq: u64,
+    disk: Vec<Phase>,
+    /// The other slot was written but perhaps not made durable: which of the
+    /// two will be read is unknown.
+    unsynced: bool,
 }
 
 pub(super) enum ReadError {
@@ -110,18 +128,38 @@ pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Where the two slots start.
+fn slot_offsets(head: usize, count: usize) -> [usize; 2] {
+    let first = head.next_multiple_of(BLOCK);
+    [first, first + (16 + count).next_multiple_of(BLOCK)]
+}
+
+fn encode_slot(seq: u64, entries: &[Entry]) -> Vec<u8> {
+    let mut out = seq.to_le_bytes().to_vec();
+    out.extend(entries.iter().map(|e| e.phase as u8));
+    out.extend(fnv1a(&out).to_le_bytes());
+    out
+}
+
+/// A new journal, in which the first slot counts.
 fn encode(entries: &[Entry]) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.extend((entries.len() as u32).to_le_bytes());
     for e in entries {
-        out.push(e.phase as u8);
         out.extend(e.ino.to_le_bytes());
+        out.extend(e.size.to_le_bytes());
+        out.extend(e.mtime_ns.to_le_bytes());
         for name in [&e.from, &e.temp, &e.to] {
             out.extend((name.len() as u16).to_le_bytes());
             out.extend(name.as_bytes());
         }
     }
     out.extend(fnv1a(&out).to_le_bytes());
+    let offsets = slot_offsets(out.len(), entries.len());
+    for (offset, seq) in offsets.into_iter().zip([1, 0]) {
+        out.resize(offset, 0);
+        out.extend(encode_slot(seq, entries));
+    }
     out
 }
 
@@ -136,44 +174,78 @@ pub(super) fn take_array<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
     take(input, N)?.try_into().ok()
 }
 
+/// The entry, its phase still to be read from a slot.
 fn decode_entry(input: &mut &[u8]) -> Option<Entry> {
-    let phase = match take_array::<1>(input)? {
-        [1] => Phase::One,
-        [2] => Phase::Two,
-        _ => return None,
-    };
     let ino = u64::from_le_bytes(take_array(input)?);
+    let size = u64::from_le_bytes(take_array(input)?);
+    let mtime_ns = i64::from_le_bytes(take_array(input)?);
     let mut name = || {
         let len = u16::from_le_bytes(take_array(input)?);
         Some(OsString::from_vec(take(input, len.into())?.to_vec()))
     };
     Some(Entry {
-        phase,
+        phase: Phase::One,
         ino,
+        size,
+        mtime_ns,
         from: name()?,
         temp: name()?,
         to: name()?,
     })
 }
 
-fn decode(bytes: &[u8]) -> Result<Vec<Entry>, &'static str> {
-    let (body, sum) = bytes
-        .split_last_chunk::<8>()
-        .ok_or("the journal is truncated")?;
-    let mut input = body
+/// The sequence number and phases of an intact slot.
+fn decode_slot(bytes: &[u8]) -> Option<(u64, Vec<Phase>)> {
+    let (body, sum) = bytes.split_last_chunk::<8>()?;
+    if u64::from_le_bytes(*sum) != fnv1a(body) {
+        return None;
+    }
+    let (seq, phases) = body.split_first_chunk::<8>()?;
+    let phase = |&b: &u8| match b {
+        1 => Some(Phase::One),
+        2 => Some(Phase::Two),
+        _ => None,
+    };
+    Some((
+        u64::from_le_bytes(*seq),
+        phases.iter().map(phase).collect::<Option<_>>()?,
+    ))
+}
+
+/// The entries, and which slot counts with what sequence number.
+fn decode(bytes: &[u8]) -> Result<(Vec<Entry>, usize, u64), &'static str> {
+    let mut input = bytes
         .strip_prefix(MAGIC)
         .ok_or("not a journal of this version")?;
-    if u64::from_le_bytes(*sum) != fnv1a(body) {
-        return Err("the journal is truncated or corrupt");
-    }
     let count = take_array(&mut input).ok_or("the journal is truncated")?;
     let count = u32::from_le_bytes(count) as usize;
     if count == 0 || count > MAX_FILES {
         return Err("impossible file count in the journal");
     }
     let mut entries = Vec::new();
-    for index in 0..count {
-        let e = decode_entry(&mut input).ok_or("malformed journal entry")?;
+    for _ in 0..count {
+        entries.push(decode_entry(&mut input).ok_or("malformed journal entry")?);
+    }
+    let body = &bytes[..bytes.len() - input.len()];
+    let sum = take_array(&mut input).ok_or("the journal is truncated")?;
+    if u64::from_le_bytes(sum) != fnv1a(body) {
+        return Err("the journal is truncated or corrupt");
+    }
+    let offsets = slot_offsets(body.len() + 8, count);
+    if bytes.len() != offsets[1] + 16 + count {
+        return Err("the journal is truncated or has trailing data");
+    }
+    let (slot, seq, phases) = offsets
+        .into_iter()
+        .enumerate()
+        .filter_map(|(slot, at)| {
+            let (seq, phases) = decode_slot(&bytes[at..][..16 + count])?;
+            Some((slot, seq, phases))
+        })
+        .max_by_key(|&(_, seq, _)| seq)
+        .ok_or("the journal is corrupt")?;
+    for (index, (e, phase)) in entries.iter_mut().zip(phases).enumerate() {
+        e.phase = phase;
         if bad_name(&e.from).is_some()
             || bad_name(&e.to).is_some()
             || !is_temp(&e.temp, index)
@@ -182,10 +254,6 @@ fn decode(bytes: &[u8]) -> Result<Vec<Entry>, &'static str> {
         {
             return Err("the journal names files it must not");
         }
-        entries.push(e);
-    }
-    if !input.is_empty() {
-        return Err("trailing data in the journal");
     }
     let mut from = HashSet::new();
     let mut to = HashSet::new();
@@ -195,7 +263,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<Entry>, &'static str> {
     {
         return Err("the journal names a file twice");
     }
-    Ok(entries)
+    Ok((entries, slot, seq))
 }
 
 /// Removes half-written journals of earlier runs and returns a free name for a
@@ -233,15 +301,19 @@ pub(super) fn clean_new(dir: &Dir) -> io::Result<OsString> {
 fn write_new(dir: &Dir, entries: &[Entry]) -> io::Result<(OsString, u64)> {
     let name = clean_new(dir)?;
     let bytes = encode(entries);
+    if bytes.len() as u64 > MAX_BYTES {
+        // It could not be read back.
+        return Err(io::Error::other("too many files for one journal"));
+    }
     let written = (|| {
         let mut file = dir.create_new(&name)?;
         // In two halves so that tests can stop with a partial file.
         let (head, tail) = bytes.split_at(bytes.len() / 2);
         for half in [head, tail] {
-            step()?;
+            step_alloc()?;
             file.write_all(half)?;
         }
-        step()?;
+        step_alloc()?;
         file.sync_all()?;
         let stat = dir.stat(&name)?;
         stat.map(|s| s.ino)
@@ -257,6 +329,18 @@ fn write_new(dir: &Dir, entries: &[Entry]) -> io::Result<(OsString, u64)> {
 }
 
 impl Journal {
+    fn new(entries: Vec<Entry>, file: u64, slot: usize, seq: u64) -> Journal {
+        let disk = entries.iter().map(|e| e.phase).collect();
+        Journal {
+            entries,
+            file,
+            slot,
+            seq,
+            disk,
+            unsynced: false,
+        }
+    }
+
     /// Puts a new journal in place and makes it durable. On failure there is
     /// none, as far as the filesystem lets us.
     pub fn create(dir: &Dir, entries: Vec<Entry>) -> io::Result<Journal> {
@@ -265,7 +349,7 @@ impl Journal {
             let _ = dir.unlink(&new);
             return Err(e);
         }
-        let journal = Journal { entries, file };
+        let journal = Journal::new(entries, file, 0, 1);
         if let Err(e) = dir.sync() {
             let _ = journal.remove(dir);
             return Err(e);
@@ -294,11 +378,11 @@ impl Journal {
         if bytes.len() as u64 > MAX_BYTES {
             return Err(ReadError::Bad("the journal is too large"));
         }
-        let entries = decode(&bytes).map_err(ReadError::Bad)?;
-        Ok(Some(Journal {
-            entries,
-            file: stat.ino,
-        }))
+        let (entries, slot, seq) = decode(&bytes).map_err(ReadError::Bad)?;
+        // The process that wrote the slot may have died before syncing it.
+        step()?;
+        file.sync_all()?;
+        Ok(Some(Journal::new(entries, stat.ino, slot, seq)))
     }
 
     fn check_ours(&self, dir: &Dir) -> io::Result<()> {
@@ -308,18 +392,61 @@ impl Journal {
         }
     }
 
-    /// Atomically replaces the journal with the current entries.
-    pub fn rewrite(&mut self, dir: &Dir) -> io::Result<()> {
-        let (new, file) = write_new(dir, &self.entries)?;
-        let renamed = self
-            .check_ours(dir)
-            .and_then(|()| dir.rename_replace(&new, NAME.as_ref()));
-        if let Err(e) = renamed {
-            let _ = dir.unlink(&new);
-            return Err(e);
+    /// Whether the phases on disk may differ from those of the entries.
+    pub fn behind(&self) -> bool {
+        self.unsynced
+            || !self
+                .entries
+                .iter()
+                .map(|e| e.phase)
+                .eq(self.disk.iter().copied())
+    }
+
+    /// Takes back changes of phase that certainly did not reach the journal,
+    /// so that nothing has been done on the strength of them.
+    pub fn forget_unwritten(&mut self) {
+        if !self.unsynced {
+            for (e, &phase) in self.entries.iter_mut().zip(&self.disk) {
+                e.phase = phase;
+            }
         }
-        self.file = file;
-        dir.sync()
+    }
+
+    /// Makes the phases of the entries durable, if they are not. On failure
+    /// the journal still holds the old or the new ones.
+    pub fn update(&mut self, dir: &Dir) -> io::Result<()> {
+        if !self.behind() {
+            return Ok(());
+        }
+        let file = dir.open_write(NAME.as_ref())?;
+        step()?;
+        if file.metadata()?.ino() != self.file {
+            return Err(io::Error::other("the journal was changed by someone else"));
+        }
+        let entries = &self.entries;
+        let count = entries.len();
+        let head: usize = entries
+            .iter()
+            .map(|e| 30 + e.from.len() + e.temp.len() + e.to.len())
+            .sum();
+        let slot = 1 - self.slot;
+        let at = slot_offsets(MAGIC.len() + 4 + head + 8, count)[slot];
+        let bytes = encode_slot(self.seq + 1, entries);
+        // In two halves so that tests can stop with a torn slot.
+        let half = bytes.len() / 2;
+        for (part, at) in [(&bytes[..half], at), (&bytes[half..], at + half)] {
+            step_in_place()?;
+            file.write_all_at(part, at as u64)?;
+        }
+        // From here on the new phases may be read back, durable or not.
+        self.unsynced = true;
+        step_in_place()?;
+        file.sync_data()?;
+        self.unsynced = false;
+        self.slot = slot;
+        self.seq += 1;
+        self.disk = self.entries.iter().map(|e| e.phase).collect();
+        Ok(())
     }
 
     pub fn remove(&self, dir: &Dir) -> io::Result<()> {

@@ -110,6 +110,7 @@ impl Case {
         let now = self.dir.snapshot();
         match result.unwrap_or_else(|e| panic!("{context}: {e}")) {
             Recovery::Clean => assert!(now == self.before || now == self.after, "{context}"),
+            Recovery::Missing(files) => panic!("{context}: {files:?} not found"),
             Recovery::RolledBack => assert_eq!(now, self.before, "{context}"),
             Recovery::Completed(m) => {
                 assert_eq!(now, self.after, "{context}");
@@ -576,9 +577,29 @@ fn entry(phase: Phase, ino: u64, from: &[u8], to: &[u8], index: usize) -> Entry 
     Entry {
         phase,
         ino,
+        size: 0,
+        mtime_ns: 0,
         from: os(from),
         temp: temp_name(7, index),
         to: os(to),
+    }
+}
+
+const MAGIC_LEN: usize = b"rivvc-rename 2\n".len();
+
+#[test]
+fn a_damaged_slot_leaves_the_other() {
+    let t = Temp::new();
+    let good = encode_for_test(&[entry(Phase::One, 1, b"a", b"001", 0)]);
+    for at in [4096, 8192] {
+        for byte in at..at + 17 {
+            let mut bytes = good.clone();
+            bytes[byte] ^= 1;
+            fs::write(t.path(journal::NAME), bytes).unwrap();
+            let dir = Dir::open(&t.0).unwrap();
+            let journal = Journal::read(&dir).ok().flatten().unwrap();
+            assert_eq!(journal.entries[0].phase, Phase::One);
+        }
     }
 }
 
@@ -618,12 +639,22 @@ fn crafted_journals_move_nothing() {
         one(b"a", b"001"),
         entry(Phase::Two, ino, b"a", b"002", 1),
     ]));
-    for len in 0..good.len() {
+    // The part before the two slots, which start blocks of their own.
+    let head = MAGIC_LEN + 4 + 30 + 1 + 29 + 3 + 8;
+    assert_eq!(good.len(), 2 * 4096 + 17);
+    for len in 0..head {
         bad.push(good[..len].to_vec());
         let mut flipped = good.clone();
         flipped[len] ^= 1;
         bad.push(flipped);
     }
+    for len in [head, 4096, 4096 + 17, 8192, good.len() - 1] {
+        bad.push(good[..len].to_vec());
+    }
+    let mut both = good.clone();
+    both[4096] ^= 1;
+    both[8192] ^= 1;
+    bad.push(both);
     bad.push([good.clone(), b"x".to_vec()].concat());
 
     let unchanged = |before: &Snapshot| {
@@ -659,23 +690,302 @@ fn a_journal_cannot_move_strangers_or_replace_files() {
     t.write(b"a", b"other");
     let ino = fs::metadata(t.path("001")).unwrap().ino();
     let put = |e: Entry| fs::write(t.path(journal::NAME), encode_for_test(&[e])).unwrap();
-    let check = || {
+    let check = |gone: Option<&[u8]>| {
         let before = t.snapshot();
-        assert!(matches!(recover(&t.0), Err(Error::Incomplete { .. })));
+        match (recover(&t.0), gone) {
+            (Ok(Recovery::Missing(m)), Some(name)) => assert_eq!(m, [os(name)]),
+            (Err(Error::Incomplete { .. }), None) => {}
+            (result, _) => panic!("{result:?}"),
+        }
         let after = t.snapshot();
         for name in [&b"001"[..], b"a"] {
             assert_eq!(after[&os(name)], before[&os(name)]);
         }
+        assert_eq!(
+            after.contains_key(OsStr::new(journal::NAME)),
+            gone.is_none()
+        );
     };
-    // Wrong inode.
+    // Wrong inode, in either phase.
     put(entry(Phase::One, ino + 1000, b"b", b"001", 0));
-    check();
-    // The original name is taken.
+    check(Some(b"b"));
+    put(entry(Phase::Two, ino + 1000, b"b", b"001", 0));
+    check(Some(b"b"));
+    // Wrong inode under the temporary name: it may be ours after all.
     fs::write(t.path(temp_name(7, 0)), b"temp").unwrap();
+    put(entry(Phase::One, ino + 1000, b"b", b"001", 0));
+    check(None);
+    // The original name is taken.
     let temp = fs::metadata(t.path(temp_name(7, 0))).unwrap().ino();
     put(entry(Phase::One, temp, b"a", b"001", 0));
-    check();
+    check(None);
     assert_eq!(fs::read(t.path(temp_name(7, 0))).unwrap(), b"temp");
+}
+
+fn is_temp_name(name: &OsString) -> bool {
+    name.as_bytes().starts_with(b".rivvc-tmp-")
+}
+
+/// Deleted or saved over while the rename was interrupted.
+#[test]
+fn vanished_files_do_not_keep_the_journal() {
+    let total = run(Plan::default(), || small().rename()).1;
+    for n in 1..=total {
+        for name in ["001", "002", "c"] {
+            for replace in [false, true] {
+                let case = small();
+                run(crashing(n), || case.rename());
+                let context = format!("crash at {n}, {name}, replaced {replace}");
+                let old = case.before[OsStr::new(name)].2;
+                let Some(at) = case.dir.snapshot().into_iter().find(|f| f.1.2 == old) else {
+                    panic!("{context}: lost");
+                };
+                let path = case.dir.path(&at.0);
+                if replace {
+                    case.dir.write(b"new", b"edited");
+                    fs::rename(case.dir.path("new"), &path).unwrap();
+                } else {
+                    fs::remove_file(&path).unwrap();
+                }
+                let result = case.recover();
+                let now = case.dir.snapshot();
+                // A replacement under a temporary name, or in the way of a
+                // file under one, keeps the journal.
+                if replace && let Err(Error::Incomplete { .. }) = result {
+                    assert!(now.contains_key(OsStr::new(journal::NAME)), "{context}");
+                    assert!(now.keys().any(is_temp_name), "{context}");
+                    assert!(now.values().any(|v| v.1 == b"edited"), "{context}");
+                    continue;
+                }
+                assert!(result.is_ok(), "{context}: {result:?} {:?}", now.keys());
+                assert_eq!(case.recover().unwrap(), Recovery::Clean, "{context}");
+                assert!(!now.contains_key(OsStr::new(journal::NAME)), "{context}");
+                let contents: Vec<_> = now.values().map(|v| &v.1[..]).collect();
+                for (other, v) in &case.before {
+                    if other != name {
+                        assert!(contents.contains(&&v.1[..]), "{context}");
+                    }
+                }
+                assert!(!now.keys().any(is_temp_name), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_deleted_during_a_failing_rename_is_reported() {
+    let mut reported = 0;
+    let total = run(Plan::default(), || small().rename()).1;
+    for m in 1..=total {
+        let case = small();
+        let path = case.dir.path("c");
+        let meddle = Box::new(move || {
+            let _ = fs::remove_file(path);
+        });
+        let plan = Plan {
+            meddle: Some((m, meddle)),
+            ..Plan::default()
+        };
+        if let Some(Err(Error::Missing { files, .. })) = run(plan, || case.rename()).0 {
+            assert_eq!(files, [os(b"c")], "step {m}");
+            assert_eq!(case.recover().unwrap(), Recovery::Clean, "step {m}");
+            reported += 1;
+        }
+    }
+    assert!(reported > 0);
+}
+
+fn full(from: usize, full_in_place: bool) -> Plan {
+    Plan {
+        full_from: Some(from),
+        full_in_place,
+        ..Plan::default()
+    }
+}
+
+/// Something fails and from then on the disk is full.
+#[test]
+fn a_disk_that_stays_full_leaves_the_old_names() {
+    let total = run(Plan::default(), || small().rename()).1;
+    let mut left = 0;
+    for in_place in [false, true] {
+        for from in 1..=total {
+            for fail_at in [None].into_iter().chain((1..=total).map(Some)) {
+                let case = small();
+                let plan = Plan {
+                    fail_at,
+                    ..full(from, in_place)
+                };
+                let result = run(plan, || case.rename()).0.unwrap();
+                let mut now = case.dir.snapshot();
+                // Litter, if removing it was what failed.
+                now.remove(OsStr::new(".rivvc-rename.journal.tmp"));
+                let context = format!("full from {from} ({in_place}), failure {fail_at:?}");
+                match result {
+                    Ok(_) => assert_eq!(now, case.after, "{context}"),
+                    Err(Error::Io(_)) => assert_eq!(now, case.before, "{context}"),
+                    // Only where even overwriting fails.
+                    Err(e) => {
+                        assert!(in_place, "{context}: {e}");
+                        left += 1;
+                        case.check_recovery(&context);
+                    }
+                }
+            }
+        }
+    }
+    // Some need the journal to leave phase 2, which then cannot be written.
+    assert!(left > 0);
+}
+
+/// The reported case: the disk fills up as phase 2 is to be recorded.
+#[test]
+fn a_disk_full_at_the_change_of_phase_needs_no_recovery() {
+    let total = run(Plan::default(), || small().rename()).1;
+    let mut failed = 0;
+    for from in 1..=total {
+        let case = small();
+        let result = run(full(from, true), || case.rename()).0.unwrap();
+        if let Err(e) = result {
+            // Not the sync, after which the new phases may be read back.
+            if matches!(e, Error::Io(_)) {
+                assert_eq!(case.dir.snapshot(), case.before, "{from}");
+                failed += 1;
+            }
+        }
+    }
+    assert!(failed > 5);
+}
+
+#[test]
+fn recovery_on_a_full_disk() {
+    let total = run(Plan::default(), || small().rename()).1;
+    for n in 1..=total {
+        for in_place in [false, true] {
+            let case = small();
+            run(crashing(n), || case.rename());
+            let context = format!("crash at {n}, full ({in_place})");
+            match run(full(1, in_place), || case.recover()).0.unwrap() {
+                Ok(_) => assert!(
+                    case.dir.snapshot() == case.before || case.dir.snapshot() == case.after,
+                    "{context}"
+                ),
+                Err(e) => {
+                    assert!(in_place, "{context}: {e}");
+                    case.check_recovery(&context);
+                }
+            }
+        }
+    }
+}
+
+/// Three files that only their names tell apart.
+fn twins() -> Case {
+    let t = Temp::new();
+    for (name, content) in [("001", "one"), ("002", "two"), ("c", "six")] {
+        t.write(name.as_bytes(), content.as_bytes());
+        set_mtime(&t.path(name));
+    }
+    Case::new(t, &[b"002", b"001", b"c"])
+}
+
+fn set_mtime(path: &Path) {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+/// Gives every file another inode, as a remount of FAT does.
+fn remount(case: &Case) {
+    let old: Vec<_> = case.dir.snapshot().into_iter().collect();
+    for (name, (_, content, ino)) in old {
+        if name.as_bytes().starts_with(journal::NAME.as_bytes()) {
+            continue;
+        }
+        let copy = case.dir.path("copy");
+        fs::write(&copy, content).unwrap();
+        set_mtime(&copy);
+        assert_ne!(fs::metadata(&copy).unwrap().ino(), ino);
+        fs::rename(copy, case.dir.path(name)).unwrap();
+    }
+}
+
+fn contents(s: &Snapshot) -> Vec<(&OsString, &[u8])> {
+    s.iter().map(|(name, v)| (name, &v.1[..])).collect()
+}
+
+fn fat(plan: Plan) -> Plan {
+    Plan {
+        unstable_inodes: true,
+        ..plan
+    }
+}
+
+#[test]
+fn recovery_on_fat_survives_new_inodes() {
+    let total = run(fat(Plan::default()), || twins().rename()).1;
+    for n in 1..=total {
+        // Also a failing rename, so that rollbacks are interrupted too.
+        for fail_at in [None].into_iter().chain((1..n).map(Some)) {
+            for k in 1.. {
+                let case = twins();
+                let plan = Plan {
+                    fail_at,
+                    ..crashing(n)
+                };
+                run(fat(plan), || case.rename());
+                remount(&case);
+                let (result, _) = run(fat(crashing(k)), || case.recover());
+                remount(&case);
+                let context = format!("crash at {n}, failure {fail_at:?}, then at {k}");
+                let last = run(fat(Plan::default()), || case.recover()).0.unwrap();
+                last.unwrap_or_else(|e| panic!("{context}: {e}"));
+                let now = case.dir.snapshot();
+                assert!(
+                    contents(&now) == contents(&case.before)
+                        || contents(&now) == contents(&case.after),
+                    "{context}"
+                );
+                if result.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn elsewhere_new_inodes_are_strangers() {
+    let case = twins();
+    let total = run(Plan::default(), || twins().rename()).1;
+    run(crashing(total / 2), || case.rename());
+    remount(&case);
+    let before = case.dir.snapshot();
+    assert!(matches!(case.recover(), Err(Error::Incomplete { .. })));
+    assert_eq!(case.dir.snapshot(), before);
+}
+
+/// On FAT a file at a name that another may have gone back to is not moved.
+#[test]
+fn fat_does_not_guess() {
+    let t = Temp::new();
+    t.write(b"001", b"one");
+    set_mtime(&t.path("001"));
+    let meta = fs::metadata(t.path("001")).unwrap();
+    let put = |phase, from: &[u8], to: &[u8], index| Entry {
+        size: meta.len(),
+        mtime_ns: 1_000_000_000_000_000,
+        ..entry(phase, 0, from, to, index)
+    };
+    // `001` is where the second was, or where the first went.
+    let entries = [
+        put(Phase::Two, b"a", b"001", 0),
+        put(Phase::One, b"001", b"002", 1),
+    ];
+    fs::write(t.path(journal::NAME), encode_for_test(&entries)).unwrap();
+    let result = run(fat(Plan::default()), || recover(&t.0)).0.unwrap();
+    assert_eq!(result.unwrap(), Recovery::Missing(vec![os(b"a")]));
+    assert_eq!(fs::read(t.path("001")).unwrap(), b"one");
 }
 
 #[test]
@@ -683,9 +993,14 @@ fn saved_order_survives_an_unrecorded_rename() {
     let case = small();
     let state = Temp::new();
     let listed = |names: &[&str]| -> Vec<saved::Entry> {
-        let entry = |n: &&str| saved::Entry {
-            ino: fs::symlink_metadata(case.dir.path(n)).unwrap().ino(),
-            name: n.into(),
+        let entry = |n: &&str| {
+            let meta = fs::symlink_metadata(case.dir.path(n)).unwrap();
+            saved::Entry {
+                ino: meta.ino(),
+                size: meta.len(),
+                mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+                name: n.into(),
+            }
         };
         names.iter().map(entry).collect()
     };
@@ -739,6 +1054,7 @@ fn a_killed_process_is_recoverable() {
             Recovery::Clean => seen[0] += 1,
             Recovery::RolledBack => seen[1] += 1,
             Recovery::Completed(_) => seen[2] += 1,
+            Recovery::Missing(files) => panic!("round {round}: {files:?} not found"),
         }
         let got: Vec<usize> = numbered()
             .iter()
