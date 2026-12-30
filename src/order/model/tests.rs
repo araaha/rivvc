@@ -94,25 +94,6 @@ fn marked_entries_gather_at_the_cursor() {
 }
 
 #[test]
-fn drags() {
-    let mut m = model("abcdef");
-    let id = |m: &Model, n: &str| m.id_of(OsStr::new(n)).unwrap();
-    assert_eq!(m.drag(id(&m, "b"), 1), None);
-    assert_eq!(m.drag(id(&m, "b"), 2), None);
-    assert_eq!(m.drag(id(&m, "b"), 4), Some(1..4));
-    assert_eq!(shown(&m), "acdbef");
-    mark(&mut m, &[0, 4]);
-    // An unmarked entry goes alone.
-    m.drag(id(&m, "f"), 0);
-    assert_eq!(shown(&m), "facdbe");
-    m.drag(id(&m, "e"), 3);
-    assert_eq!(shown(&m), "fcaedb");
-    m.drag(id(&m, "a"), 99);
-    assert_eq!(shown(&m), "fcdbae");
-    assert_eq!(under(&m), "a");
-}
-
-#[test]
 fn cut_and_paste() {
     let mut m = model("abcdef");
     m.set_cursor(1);
@@ -121,7 +102,6 @@ fn cut_and_paste() {
     assert_eq!(under(&m), "c");
     assert_eq!(m.nudge_right(1), None);
     assert_eq!(m.move_to_end(), None);
-    assert_eq!(m.drag(m.ids()[0], 3), None);
     assert_eq!(m.redo(), None);
     mark(&mut m, &[3, 4]);
     m.cut();
@@ -370,10 +350,7 @@ fn random_operations() {
                 6 => m.nudge_down(rng.below(3), rng.below(6)),
                 7 => m.move_to(pos),
                 8 => m.move_to_end(),
-                9 => match m.ids().get(rng.below(m.len())) {
-                    Some(&id) => m.drag(id, pos),
-                    None => None,
-                },
+                9 => m.move_to_start(),
                 10 => m.cut(),
                 11 => m.paste_before(),
                 12 => m.paste_after(),
@@ -485,9 +462,6 @@ fn timing() {
     });
     time("redo", &mut m, &|m| {
         m.redo();
-    });
-    time("drag 5000", &mut m, &|m| {
-        m.drag(m.ids()[0], N);
     });
     time("cut 5000", &mut m, &|m| {
         m.cut();

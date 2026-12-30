@@ -210,25 +210,6 @@ impl Model {
         self.shift(|_, end| end)
     }
 
-    /// Drops the dragged entry at the insertion point `at` (0..=len). A marked
-    /// entry takes all marked entries with it.
-    pub fn drag(&mut self, id: u64, at: usize) -> Changed {
-        if !self.cut.is_empty() || !self.full.contains(&id) {
-            return None;
-        }
-        let marked = self.is_marked(id);
-        let at = at.min(self.full.len());
-        let (block, rest): (Vec<u64>, Vec<u64>) = self
-            .full
-            .iter()
-            .partition(|&&i| if marked { self.is_marked(i) } else { i == id });
-        let before = self.full[..at]
-            .iter()
-            .filter(|&&i| if marked { !self.is_marked(i) } else { i != id })
-            .count();
-        self.reorder(splice(rest, &block, before))
-    }
-
     /// `to` maps the block's position among the other entries, and their
     /// number, to the destination.
     fn shift(&mut self, to: impl FnOnce(usize, usize) -> usize) -> Changed {
