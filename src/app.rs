@@ -8,12 +8,13 @@ use std::os::unix::net::UnixStream;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use rivvc::action::Action;
 use rivvc::browse::{Browser, Opened};
+use rivvc::keymap::{Engine, Keymap};
 use rivvc::render::{self, CpuRenderer, Renderer};
 use rivvc::repeat::Repeat;
 use rivvc::view::{Placement, View};
 
-use crate::action::Action;
 use crate::trace::{self, trace};
 use crate::wl::conn::{Conn, Event};
 use crate::wl::shm::Mapping;
@@ -235,7 +236,9 @@ struct App {
     modifiers: xkb::Modifiers,
     repeat: Repeat,
     /// What the key being repeated does.
-    repeating: Action,
+    repeating: Option<Action>,
+    keys: Keymap,
+    engine: Engine,
 
     browser: Option<Browser>,
     view: View,
@@ -282,7 +285,9 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
         xkb: None,
         modifiers: xkb::Modifiers::default(),
         repeat: Repeat::new(),
-        repeating: Action::Quit,
+        repeating: None,
+        keys: Keymap::default(),
+        engine: Engine::new(),
         browser: None,
         view: View::new(1, 1, 1, 1),
         image_serial: 0,
@@ -311,6 +316,7 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
         if !open {
             return Err(Error::Disconnected);
         }
+        app.keys_tick();
         app.repeat_tick();
         let drew = app.draw()?;
         if let Err(e) = app.conn.flush() {
@@ -340,7 +346,7 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
         let decode_fd = decoder.as_ref().map_or(-1, |(_, s)| s.as_raw_fd());
         let browser_fd = app.browser.as_ref().map_or(-1, Browser::fd);
         let mut fds = [watch(app.conn.fd()), watch(decode_fd), watch(browser_fd)];
-        let timeout = app.repeat.poll_timeout(Instant::now());
+        let timeout = app.timeout(Instant::now());
         // SAFETY: a valid array of the given length; negative fds are ignored.
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
             let e = io::Error::last_os_error();
@@ -379,6 +385,17 @@ impl App {
                     .is_some_and(|o| o.interface == Interface::Keyboard)
         };
         Ok(self.conn.next_event(takes_fd)?)
+    }
+
+    /// Timeout for `poll`: until something is due, or -1.
+    fn timeout(&self, now: Instant) -> i32 {
+        let until = |at: Instant| {
+            let left = at.saturating_duration_since(now);
+            i32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+        };
+        let repeat = self.repeat.deadline().map(until);
+        let keys = self.engine.deadline().map(until);
+        repeat.into_iter().chain(keys).min().unwrap_or(-1)
     }
 
     /// A failed write usually means a protocol error is waiting to be read.

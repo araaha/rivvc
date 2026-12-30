@@ -1,77 +1,6 @@
-//! What keys, clicks and the wheel mean. No protocol here.
+//! What clicks and the wheel mean. No protocol here.
 
-use rivvc::browse::Nav;
-use rivvc::view::Mode;
-
-use crate::action::Action;
-
-const SPACE: u32 = 0x20;
-const BACKSPACE: u32 = 0xff08;
-const LEFT: u32 = 0xff51;
-const UP: u32 = 0xff52;
-const RIGHT: u32 = 0xff53;
-const DOWN: u32 = 0xff54;
-const KP_ADD: u32 = 0xffab;
-const KP_SUBTRACT: u32 = 0xffad;
-
-const fn key(c: char) -> u32 {
-    // Printable ASCII key symbols are the character codes.
-    c as u32
-}
-
-/// Key symbol, whether Control is held, and what that does.
-const BINDINGS: &[(u32, bool, Action)] = {
-    use Action::*;
-    &[
-        (key('q'), false, Quit),
-        (key('f'), false, Fullscreen),
-        (key('g'), false, Go(Nav::First)),
-        (key('G'), false, Go(Nav::Last)),
-        (key('n'), false, Go(Nav::Next)),
-        (SPACE, false, Go(Nav::Next)),
-        (key('p'), false, Go(Nav::Previous)),
-        (BACKSPACE, false, Go(Nav::Previous)),
-        (key(']'), false, Go(Nav::Skip(10))),
-        (key('['), false, Go(Nav::Skip(-10))),
-        (key('h'), false, Pan(-1, 0)),
-        (key('j'), false, Pan(0, 1)),
-        (key('k'), false, Pan(0, -1)),
-        (key('l'), false, Pan(1, 0)),
-        (LEFT, false, Pan(-1, 0)),
-        (DOWN, false, Pan(0, 1)),
-        (UP, false, Pan(0, -1)),
-        (RIGHT, false, Pan(1, 0)),
-        (key('h'), true, PanPage(-1, 0)),
-        (key('j'), true, PanPage(0, 1)),
-        (key('k'), true, PanPage(0, -1)),
-        (key('l'), true, PanPage(1, 0)),
-        (LEFT, true, PanPage(-1, 0)),
-        (DOWN, true, PanPage(0, 1)),
-        (UP, true, PanPage(0, -1)),
-        (RIGHT, true, PanPage(1, 0)),
-        (key('='), false, ZoomIn),
-        (KP_ADD, false, ZoomIn),
-        (key('-'), false, ZoomOut),
-        (KP_SUBTRACT, false, ZoomOut),
-        (key('+'), false, Show(Mode::Actual)),
-        (key('z'), false, Centre),
-        (key('w'), false, Show(Mode::Optimal)),
-        (key('W'), false, Show(Mode::Fit)),
-        (key('F'), false, Show(Mode::Fill)),
-        (key('e'), false, Show(Mode::Width)),
-        (key('E'), false, Show(Mode::Height)),
-        (key(','), false, Rotate270),
-        (key('.'), false, Rotate90),
-        (key('H'), false, FlipHorizontal),
-        (key('V'), false, FlipVertical),
-        (key('a'), false, Antialias),
-    ]
-};
-
-pub fn lookup(sym: u32, ctrl: bool) -> Option<Action> {
-    let binding = BINDINGS.iter().find(|b| (b.0, b.1) == (sym, ctrl));
-    binding.map(|b| b.2)
-}
+use rivvc::action::Action;
 
 /// Shift, Control, the locks, level shifts and the like.
 pub fn is_modifier(sym: u32) -> bool {
@@ -81,9 +10,9 @@ pub fn is_modifier(sym: u32) -> bool {
 /// What a left click at `x` does in a window `width` wide.
 pub fn click(x: f64, width: f64) -> Option<Action> {
     if x < width / 3.0 {
-        Some(Action::Go(Nav::Previous))
+        Some(Action::Previous)
     } else if x >= width * 2.0 / 3.0 {
-        Some(Action::Go(Nav::Next))
+        Some(Action::Next)
     } else {
         None
     }
@@ -152,47 +81,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn looks_up_keys_with_and_without_control() {
-        assert_eq!(lookup(key('q'), false), Some(Action::Quit));
-        assert_eq!(lookup(key('Q'), false), None);
-        assert_eq!(lookup(key('q'), true), None);
-        assert_eq!(lookup(key('h'), false), Some(Action::Pan(-1, 0)));
-        assert_eq!(lookup(key('h'), true), Some(Action::PanPage(-1, 0)));
-        assert_eq!(lookup(key('H'), false), Some(Action::FlipHorizontal));
-        assert_eq!(lookup(DOWN, true), Some(Action::PanPage(0, 1)));
-        assert_eq!(lookup(key('='), false), Some(Action::ZoomIn));
-        assert_eq!(lookup(key('+'), false), Some(Action::Show(Mode::Actual)));
-    }
-
-    #[test]
-    fn no_key_is_bound_twice() {
-        for (i, a) in BINDINGS.iter().enumerate() {
-            assert!(
-                BINDINGS[i + 1..].iter().all(|b| (a.0, a.1) != (b.0, b.1)),
-                "{:#x}",
-                a.0
-            );
-        }
-    }
-
-    #[test]
     fn modifiers_and_repeating_actions() {
         // Shift_L, Control_R, Caps_Lock, Super_L, ISO_Level3_Shift, Num_Lock.
         for sym in [0xffe1, 0xffe4, 0xffe5, 0xffeb, 0xfe03, 0xff7f] {
             assert!(is_modifier(sym), "{sym:#x}");
         }
-        assert!(!is_modifier(key('q')) && !is_modifier(LEFT));
-        assert!(Action::Go(Nav::Next).repeats() && Action::ZoomOut.repeats());
-        assert!(!Action::Quit.repeats() && !Action::Rotate90.repeats());
+        assert!(!is_modifier(u32::from('q')) && !is_modifier(0xff51));
+        assert!(Action::Next.repeats() && Action::ZoomOut.repeats());
+        assert!(!Action::Quit.repeats() && !Action::RotateRight.repeats());
     }
 
     #[test]
     fn click_zones_are_thirds() {
-        assert_eq!(click(0.0, 900.0), Some(Action::Go(Nav::Previous)));
-        assert_eq!(click(299.9, 900.0), Some(Action::Go(Nav::Previous)));
+        assert_eq!(click(0.0, 900.0), Some(Action::Previous));
+        assert_eq!(click(299.9, 900.0), Some(Action::Previous));
         assert_eq!(click(300.0, 900.0), None);
         assert_eq!(click(599.9, 900.0), None);
-        assert_eq!(click(600.0, 900.0), Some(Action::Go(Nav::Next)));
+        assert_eq!(click(600.0, 900.0), Some(Action::Next));
     }
 
     #[test]

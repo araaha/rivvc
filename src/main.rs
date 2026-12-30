@@ -1,6 +1,5 @@
 //! rivvc, a Wayland image viewer.
 
-mod action;
 mod app;
 mod input;
 mod trace;

@@ -95,6 +95,8 @@ pub enum Nav {
     Previous,
     First,
     Last,
+    /// The file at this position, from zero.
+    At(usize),
     /// This many files forward, or backward if negative.
     Skip(isize),
 }
@@ -416,6 +418,15 @@ impl Browser {
             Nav::Next => 1,
             Nav::Previous => -1,
             Nav::Skip(delta) => delta,
+            Nav::At(index) => {
+                let start = index.min(end);
+                return Some(Query {
+                    start,
+                    forward: start >= base,
+                    lo: 0,
+                    hi: end,
+                });
+            }
             Nav::First | Nav::Last => {
                 let forward = nav == Nav::First;
                 return Some(Query {

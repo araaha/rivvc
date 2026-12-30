@@ -2,10 +2,12 @@
 
 use std::time::Instant;
 
+use rivvc::action::{Action, Direction, Mode, ScaleMode};
 use rivvc::browse::Nav;
+use rivvc::keymap::Match;
+use rivvc::view;
 
 use super::{App, Error, Global, MAX_KEYMAP_SIZE};
-use crate::action::Action;
 use crate::input::{self, Wheel};
 use crate::trace::trace;
 use crate::wl::conn::Event;
@@ -34,6 +36,26 @@ pub(super) struct Pointer {
     /// The middle button is down.
     dragging: bool,
     wheel: Wheel,
+}
+
+/// Steps along each axis: -1 is left or up.
+fn step(direction: Direction) -> (i32, i32) {
+    match direction {
+        Direction::Left => (-1, 0),
+        Direction::Right => (1, 0),
+        Direction::Up => (0, -1),
+        Direction::Down => (0, 1),
+    }
+}
+
+pub(super) fn view_mode(mode: ScaleMode) -> view::Mode {
+    match mode {
+        ScaleMode::Optimal => view::Mode::Optimal,
+        ScaleMode::Fit => view::Mode::Fit,
+        ScaleMode::Fill => view::Mode::Fill,
+        ScaleMode::Width => view::Mode::Width,
+        ScaleMode::Height => view::Mode::Height,
+    }
 }
 
 /// `wl_fixed`: 24.8 bits.
@@ -65,6 +87,7 @@ impl App {
             self.keymap = None;
             self.xkb = None;
             self.repeat.cancel();
+            self.engine.clear();
         }
     }
 
@@ -127,7 +150,10 @@ impl App {
                 // 1 is xkb_v1, the only format with text in it.
                 self.keymap = e.fd.filter(|_| format == 1).map(|fd| (fd, size));
             }
-            event::KEYBOARD_LEAVE => self.repeat.cancel(),
+            event::KEYBOARD_LEAVE => {
+                self.repeat.cancel();
+                self.engine.clear();
+            }
             event::KEYBOARD_MODIFIERS => {
                 let _serial = args.uint()?;
                 self.modifiers = xkb::Modifiers {
@@ -162,28 +188,43 @@ impl App {
 
     fn key_press(&mut self, key: u32) {
         self.load_keymap();
-        let sym = self.xkb.as_ref().map_or(0, |k| k.sym(key));
-        trace!("key {key} pressed, sym {sym:#x}");
-        if input::is_modifier(sym) {
+        let Some(xkb) = &self.xkb else {
+            return;
+        };
+        let input = xkb.input(key, self.modifiers);
+        trace!("key {key} pressed, sym {:#x}", input.sym);
+        if input::is_modifier(input.sym) {
             return;
         }
-        let action = if self.modifiers.alt_or_super() {
-            None
-        } else {
-            input::lookup(sym, self.modifiers.control())
-        };
-        match action {
-            Some(action) if action.repeats() => {
-                self.act(action);
-                self.repeating = action;
-                self.repeat.press(key, Instant::now());
-            }
-            _ => {
-                self.repeat.cancel();
-                if let Some(action) = action {
-                    self.act(action);
-                }
-            }
+        let now = Instant::now();
+        let matches = self.engine.feed(&self.keys, Mode::Viewer, input, now);
+        // What the key did by itself can be repeated by holding it, without
+        // the count.
+        let repeating = matches
+            .last()
+            .filter(|m| self.engine.pending().is_empty() && m.action.repeats())
+            .map(|m| m.action.clone());
+        match &repeating {
+            Some(_) => self.repeat.press(key, now),
+            None => self.repeat.cancel(),
+        }
+        self.repeating = repeating;
+        self.run(matches);
+    }
+
+    fn run(&mut self, matches: Vec<Match>) {
+        for m in matches {
+            self.act(&m.action, m.count);
+        }
+    }
+
+    /// Runs an ambiguous binding that has waited long enough. To be called once
+    /// all input received has been handled.
+    pub(super) fn keys_tick(&mut self) {
+        let now = Instant::now();
+        if self.engine.deadline().is_some_and(|at| now >= at) {
+            let matches = self.engine.timeout(&self.keys, Mode::Viewer, now);
+            self.run(matches);
         }
     }
 
@@ -193,11 +234,14 @@ impl App {
         if self.repeat.tick(Instant::now()).is_none() {
             return;
         }
+        let Some(action) = self.repeating.clone() else {
+            return;
+        };
         // Moving on before the last image was seen would only pile up work.
-        if matches!(self.repeating, Action::Go(_)) && !self.image_on_screen() {
+        if action.navigates() && !self.image_on_screen() {
             return;
         }
-        self.act(self.repeating);
+        self.act(&action, None);
     }
 
     /// The image to show has been drawn, and the compositor wants the next
@@ -214,35 +258,59 @@ impl App {
         }
     }
 
-    /// Changes to the view show up in the next `draw`.
-    fn act(&mut self, action: Action) {
-        match action {
+    /// Changes to the view show up in the next `draw`. A count moves that many
+    /// files, pans or zooms that many steps, or is the position for `first` and
+    /// `last`; other actions ignore it.
+    fn act(&mut self, action: &Action, count: Option<u32>) {
+        let times = count.unwrap_or(1);
+        // Keeps a silly count from stalling us.
+        let steps = times.min(view::ZOOM_STEPS.len() as u32);
+        let signed = isize::try_from(times).unwrap_or(isize::MAX);
+        let at = count.map(|n| Nav::At(n.saturating_sub(1) as usize));
+        match *action {
             Action::Quit => self.quit = true,
-            Action::Fullscreen => {
-                let on = !self.fullscreen_asked.unwrap_or(self.fullscreen);
-                self.fullscreen_asked = Some(on);
-                if !on {
-                    self.conn
-                        .request(self.toplevel, request::TOPLEVEL_UNSET_FULLSCREEN);
-                } else {
-                    // No output: the compositor chooses.
-                    self.conn
-                        .request(self.toplevel, request::TOPLEVEL_SET_FULLSCREEN)
-                        .uint(0);
-                }
+            Action::ToggleFullscreen => self.toggle_fullscreen(),
+            Action::Next => self.navigate(count.map_or(Nav::Next, |_| Nav::Skip(signed))),
+            Action::Previous => {
+                self.navigate(count.map_or(Nav::Previous, |_| Nav::Skip(-signed)));
             }
-            Action::Go(nav) => self.navigate(nav),
-            Action::Pan(dx, dy) => self.view.pan(dx, dy),
-            Action::PanPage(dx, dy) => self.view.pan_page(dx, dy),
-            Action::ZoomIn => self.view.zoom_in(),
-            Action::ZoomOut => self.view.zoom_out(),
-            Action::Show(mode) => self.view.set_mode(mode),
-            Action::Centre => self.view.centre(),
-            Action::Rotate90 => self.view.rotate_90(),
-            Action::Rotate270 => self.view.rotate_270(),
+            Action::First => self.navigate(at.unwrap_or(Nav::First)),
+            Action::Last => self.navigate(at.unwrap_or(Nav::Last)),
+            Action::Skip(n) => self.navigate(Nav::Skip((n as isize).saturating_mul(signed))),
+            Action::Pan(d) => {
+                let (dx, dy) = step(d);
+                (0..steps).for_each(|_| self.view.pan(dx, dy));
+            }
+            Action::PagePan(d) => {
+                let (dx, dy) = step(d);
+                (0..steps).for_each(|_| self.view.pan_page(dx, dy));
+            }
+            Action::ZoomIn => (0..steps).for_each(|_| self.view.zoom_in()),
+            Action::ZoomOut => (0..steps).for_each(|_| self.view.zoom_out()),
+            Action::ActualSize => self.view.set_mode(view::Mode::Actual),
+            Action::Scale(mode) => self.view.set_mode(view_mode(mode)),
+            Action::Center => self.view.centre(),
+            Action::RotateRight => self.view.rotate_90(),
+            Action::RotateLeft => self.view.rotate_270(),
             Action::FlipHorizontal => self.view.flip_horizontal(),
             Action::FlipVertical => self.view.flip_vertical(),
-            Action::Antialias => self.view.toggle_antialias(),
+            Action::ToggleAntialiasing => self.view.toggle_antialias(),
+            // Gallery, slideshow, marks and the rest do not exist yet.
+            _ => {}
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let on = !self.fullscreen_asked.unwrap_or(self.fullscreen);
+        self.fullscreen_asked = Some(on);
+        if !on {
+            self.conn
+                .request(self.toplevel, request::TOPLEVEL_UNSET_FULLSCREEN);
+        } else {
+            // No output: the compositor chooses.
+            self.conn
+                .request(self.toplevel, request::TOPLEVEL_SET_FULLSCREEN)
+                .uint(0);
         }
     }
 
@@ -304,7 +372,7 @@ impl App {
                     let x = pointer.at.0;
                     let width = self.shown.map(|s| f64::from(s.size.logical.0));
                     if let Some(action) = width.and_then(|w| input::click(x, w)) {
-                        self.act(action);
+                        self.act(&action, None);
                     }
                 }
             }
