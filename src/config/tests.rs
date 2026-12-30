@@ -249,7 +249,29 @@ fn syntax_error_gives_all_defaults() {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].pos.is_some());
         assert_default_settings(&config);
+        assert_no_exec(&config);
     }
+}
+
+fn assert_no_exec(config: &Config) {
+    assert!(config.exec_disabled);
+    for mode in [Mode::Viewer, Mode::Gallery] {
+        assert_eq!(bound(config, mode, "X"), None);
+        assert!(bound(config, mode, "q").is_some());
+    }
+}
+
+#[test]
+fn only_a_discarded_file_loses_exec() {
+    let default = Config::default();
+    assert!(bound(&default, Mode::Viewer, "X").is_some());
+    let (config, warnings) = Config::parse("nonsense = 1");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(config, default);
+    // A directory cannot be read as a file.
+    let (config, warnings) = Config::load_from(&env::temp_dir());
+    assert_eq!(warnings.len(), 1);
+    assert_no_exec(&config);
 }
 
 #[test]

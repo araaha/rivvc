@@ -155,6 +155,33 @@ fn translucent_background_is_premultiplied() {
 }
 
 #[test]
+fn a_notice_is_centred_even_with_the_bar_hidden() {
+    let Some(mut r) = renderer() else { return };
+    let style = BarStyle {
+        visible: false,
+        ..BarStyle::default()
+    };
+    let mut buf = vec![0; 400 * 200];
+    draw_notice(
+        &mut r,
+        &mut buf,
+        (400, 200),
+        1.0,
+        &style,
+        0xff00_0000,
+        "gone",
+    );
+    let lit: Vec<usize> = (0..buf.len()).filter(|&i| buf[i] > 0xff00_0000).collect();
+    let (first, last) = (lit.first().unwrap(), lit.last().unwrap());
+    assert!(first / 400 > 70 && last / 400 < 130);
+    assert!(lit.iter().all(|i| (150..250).contains(&(i % 400))));
+    for (w, h) in [(0, 0), (1, 1), (50, 3)] {
+        let mut buf = vec![0; (w * h) as usize];
+        draw_notice(&mut r, &mut buf, (w, h), 2.0, &style, 0, "gone");
+    }
+}
+
+#[test]
 fn tiny_and_hidden() {
     let Some(mut r) = renderer() else { return };
     let (style, data) = (full_style(), data());

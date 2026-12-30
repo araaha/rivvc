@@ -424,5 +424,38 @@ pub fn draw(
     rect
 }
 
+/// Draws `message` centred in a `width` x `height` buffer of `background`,
+/// with the bar's font and text colour. Only the rows of the line are written.
+pub fn draw_notice(
+    text: &mut TextRenderer,
+    buf: &mut [u32],
+    (width, height): (u32, u32),
+    scale: f64,
+    style: &BarStyle,
+    background: Color,
+    message: &str,
+) {
+    let style = BarStyle {
+        // Shown even if the bar is not.
+        visible: true,
+        position: Position::Top,
+        left: Vec::new(),
+        center: vec![Module::Name],
+        right: Vec::new(),
+        background,
+        ..style.clone()
+    };
+    let data = BarData {
+        name: message,
+        ..BarData::default()
+    };
+    let rows = self::height(text, &style, scale).min(height);
+    let from = ((height - rows) / 2) as usize * width as usize;
+    let Some(strip) = buf.get_mut(from..) else {
+        return;
+    };
+    draw(text, strip, width, rows, width, scale, &style, &data);
+}
+
 #[cfg(test)]
 mod tests;

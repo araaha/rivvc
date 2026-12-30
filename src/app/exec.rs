@@ -42,6 +42,20 @@ impl Sight {
     }
 }
 
+/// Why a command may not run now: it would act on a file that is not the one
+/// the user sees or is heading for.
+fn refusal(sight: &Sight, image: u64, pending: bool, gone: bool) -> Option<&'static str> {
+    if gone {
+        Some("not run: no file left")
+    } else if pending {
+        Some("not run: another image is loading")
+    } else if !sight.allows(image) {
+        Some("not run: the image was not on screen yet")
+    } else {
+        None
+    }
+}
+
 /// What became of a command.
 pub(super) struct Ran {
     /// The files it ran on.
@@ -105,14 +119,15 @@ fn run(
 
 impl App {
     /// Without marks, `{files}` is the current file. Runs only if that is the
-    /// one on screen, and no command is running on it.
+    /// one on screen, no navigation is waiting, and no command is running on it.
     pub(super) fn exec(&mut self, exec: &Exec) {
-        if self.browser.is_some() && !self.sight.allows(self.image_serial) {
-            return self.notify("not run: the image was not on screen yet".into());
-        }
         let Some(browser) = &self.browser else {
             return;
         };
+        let (pending, gone) = (browser.is_pending(), browser.is_gone());
+        if let Some(why) = refusal(&self.sight, self.image_serial, pending, gone) {
+            return self.notify(why.into());
+        }
         let file = browser.path().to_path_buf();
         if self.running.contains(&file) {
             return;
@@ -169,6 +184,17 @@ mod tests {
         assert!(!sight.allows(2), "keys typed across a change");
         sight.key(false);
         assert!(sight.allows(2));
+    }
+
+    #[test]
+    fn refuses_while_loading_or_without_a_file() {
+        let mut sight = Sight::default();
+        sight.presented(1);
+        sight.key(false);
+        assert_eq!(refusal(&sight, 1, false, false), None);
+        assert!(refusal(&sight, 1, true, false).is_some());
+        assert!(refusal(&sight, 1, false, true).is_some());
+        assert!(refusal(&sight, 2, false, false).is_some());
     }
 
     #[test]

@@ -397,6 +397,13 @@ impl Keymap {
         self.bindings_mut(mode).remove(keys).is_some()
     }
 
+    /// Removes every binding that runs a command.
+    pub fn unbind_exec(&mut self) {
+        for bindings in [&mut self.viewer, &mut self.gallery] {
+            bindings.retain(|_, action| !matches!(action, Action::Exec(_)));
+        }
+    }
+
     pub fn get(&self, mode: Mode, keys: &[Key]) -> Option<&Action> {
         self.bindings(mode).get(keys)
     }

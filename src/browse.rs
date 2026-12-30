@@ -451,6 +451,12 @@ impl Browser {
         })
     }
 
+    /// The image to show is of a removed file and no other is coming: nothing
+    /// is left that could be shown.
+    pub fn is_gone(&self) -> bool {
+        self.removed[self.current] && self.pending.is_none()
+    }
+
     /// A navigation is waiting for a decode.
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()

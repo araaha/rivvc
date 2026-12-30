@@ -132,6 +132,24 @@ impl App {
         })
     }
 
+    /// Says in the middle of buffer `index` that there is no file left, or
+    /// shows the current message there.
+    pub(super) fn draw_empty(&mut self, index: usize, state: &BarState, scale: f64) {
+        let (Some(text), Some(buffer)) = (&mut self.text, self.buffers.get_mut(index)) else {
+            return;
+        };
+        let (w, h) = buffer.size;
+        bar::draw_notice(
+            text,
+            buffer.map.pixels_mut(),
+            (w, h),
+            scale,
+            &self.config.bar,
+            self.config.background | 0xff00_0000,
+            state.message.as_deref().unwrap_or("No files left"),
+        );
+    }
+
     /// Draws the bar into its part of buffer `index`.
     pub(super) fn draw_bar(&mut self, index: usize, state: &BarState, height: u32, scale: f64) {
         let style = &self.config.bar;

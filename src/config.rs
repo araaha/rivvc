@@ -2,7 +2,7 @@
 //! `~/.config/rivvc/config.toml`.
 //!
 //! A bad configuration never stops the viewer. A file that cannot be read or
-//! parsed gives the defaults; an unknown key or a bad value only affects that
+//! parsed gives the defaults, but with no `exec` binding; an unknown key or a bad value only affects that
 //! item. Either way there is a [`Warning`].
 //!
 //! ```toml
@@ -86,6 +86,9 @@ pub struct Config {
     pub background: Color,
     pub scale: ScaleMode,
     pub viewer: Viewer,
+    /// The file was discarded as a whole, so nothing is bound to `exec`: the
+    /// user may have rebound or unbound the defaults.
+    pub exec_disabled: bool,
 }
 
 impl Default for Config {
@@ -98,6 +101,7 @@ impl Default for Config {
             background: 0xff24_2424,
             scale: ScaleMode::Fit,
             viewer: Viewer::default(),
+            exec_disabled: false,
         }
     }
 }
@@ -214,7 +218,7 @@ impl Config {
                     pos: None,
                     message: format!("cannot read: {e}"),
                 };
-                (Self::default(), vec![warning])
+                (Self::discarded(), vec![warning])
             }
         };
         for warning in &mut warnings {
@@ -229,9 +233,20 @@ impl Config {
         let mut warnings = Warnings(Vec::new());
         match toml::parse(text) {
             Ok(root) => config.read(&root, &mut warnings),
-            Err(e) => warnings.add(e.pos, e.message),
+            Err(e) => {
+                config = Self::discarded();
+                warnings.add(e.pos, e.message);
+            }
         }
         (config, warnings.0)
+    }
+
+    /// The defaults, for a file that cannot be used.
+    fn discarded() -> Self {
+        let mut config = Self::default();
+        config.keys.unbind_exec();
+        config.exec_disabled = true;
+        config
     }
 
     fn read(&mut self, root: &Table, w: &mut Warnings) {

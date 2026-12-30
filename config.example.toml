@@ -67,7 +67,9 @@ background = "folder"
 # exec COMMAND. DIR is left, down, up or right.
 #
 # exec runs the command directly, never through a shell. {file} is the current
-# file, and a word {files} is each marked file, or the current one.
+# file, and a word {files} is each marked file, or the current one. It is
+# refused while another image is loading. If this file has a syntax error or
+# cannot be read, it is ignored and nothing is bound to exec, "X" included.
 #
 # Not implemented yet (they do nothing): print-quit, mode, slideshow, reload,
 # remove, alternate, toggle-checkerboard, toggle-animation, frame-next,

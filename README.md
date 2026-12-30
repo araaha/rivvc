@@ -22,6 +22,8 @@ the wheel zooms at the pointer and the middle button drags.
 `$XDG_CONFIG_HOME/rivvc/config.toml`, or `~/.config/rivvc/config.toml`.
 [config.example.toml](config.example.toml) lists every option, key and action
 with the defaults.
+A file with a syntax error, or one that cannot be read, is ignored as a whole,
+and then nothing is bound to `exec`, `X` included.
 
 `RIVVC_TRACE=1` prints timings to stderr.
 
@@ -45,5 +47,8 @@ with the defaults.
 | `f` | fullscreen |
 | `Ctrl+s` | status bar |
 | `X` | run `garbage put` on the file (moves it to the trash) |
+
+`X` does nothing but say so while another image is loading. When no file is
+left, the window says that.
 
 A count before a key repeats it: `5n`, `10l`, `3=`; `5G` goes to the fifth file.

@@ -195,6 +195,8 @@ struct Picture {
     top: u32,
     /// Sampled without filtering until the levels are there.
     rough: bool,
+    /// No file is left to show: there is no image, only a notice.
+    empty: bool,
 }
 
 /// What the latest committed frame shows.
@@ -369,6 +371,9 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         message: None,
         info: status::FileInfo::default(),
     };
+    if app.config.exec_disabled {
+        app.notify("config file ignored: exec bindings are off".into());
+    }
     let mode = seat::view_mode(app.config.scale);
     app.view.set_zoom_policy(mode, app.config.viewer.keep_zoom);
     // With a cached path this is done long before the window is configured.
@@ -824,8 +829,12 @@ impl App {
         if self.toplevel == 0 {
             return;
         }
-        let title = self.browser.as_ref().map_or_else(
-            || "rivvc".to_owned(),
+        let gone = self.browser.as_ref().is_some_and(Browser::is_gone);
+        let title = self.browser.as_ref().filter(|_| !gone).map_or_else(
+            || match gone {
+                true => "no files left - rivvc".to_owned(),
+                false => "rivvc".to_owned(),
+            },
             |b| {
                 // Keeps the title within a protocol message.
                 let name = b.name().to_string_lossy();
@@ -905,7 +914,12 @@ impl App {
         let (w, h) = size.buffer;
         let scale = self.scale();
         let ratio = f64::from(scale) / 120.0;
-        let bar = if self.config.bar.visible {
+        let empty = self.browser.as_ref().is_some_and(Browser::is_gone);
+        if empty {
+            // For the notice, even with the bar hidden.
+            self.load_font();
+        }
+        let bar = if self.config.bar.visible && !empty {
             self.bar_height(h, ratio)
         } else {
             0
@@ -933,9 +947,10 @@ impl App {
                     Position::Bottom => 0,
                 },
                 rough,
+                empty,
             },
             // Until the font arrives, the bar's place is left blank.
-            bar: if bar > 0 && self.text.is_some() {
+            bar: if (bar > 0 || empty) && self.text.is_some() {
                 self.bar_state()
             } else {
                 None
@@ -962,21 +977,26 @@ impl App {
         if buffer.holds != Some(picture) {
             let start = if trace::enabled() { trace::now() } else { 0 };
             trace!("render start {w}x{area}, scale {scale}/120");
-            let levels = browser.levels().map_or(&[][..], |l| l.as_slice());
-            let from = picture.top as usize * w as usize;
-            self.renderer.render(
-                browser.image(),
-                levels,
-                &Placement {
-                    antialias: picture.placement.antialias && !picture.rough,
-                    ..picture.placement
-                },
-                &mut buffer.map.pixels_mut()[from..],
-                w,
-                area,
-                // The window itself is opaque.
-                self.config.background | 0xff00_0000,
-            );
+            if empty {
+                let bg = self.config.background | 0xff00_0000;
+                buffer.map.pixels_mut().fill(bg);
+            } else {
+                let levels = browser.levels().map_or(&[][..], |l| l.as_slice());
+                let from = picture.top as usize * w as usize;
+                self.renderer.render(
+                    browser.image(),
+                    levels,
+                    &Placement {
+                        antialias: picture.placement.antialias && !picture.rough,
+                        ..picture.placement
+                    },
+                    &mut buffer.map.pixels_mut()[from..],
+                    w,
+                    area,
+                    // The window itself is opaque.
+                    self.config.background | 0xff00_0000,
+                );
+            }
             buffer.holds = Some(picture);
             trace!(
                 "render end {w}x{area}, {:.3} ms",
@@ -989,15 +1009,26 @@ impl App {
             buffer.map.pixels_mut()[from..from + rows].fill(self.config.background | 0xff00_0000);
         }
         // The compositor already has this picture: only the bar differs.
-        let bar_only = self.shown.as_ref().is_some_and(|s| s.picture == picture);
+        let bar_only = !empty && self.shown.as_ref().is_some_and(|s| s.picture == picture);
         buffer.busy = true;
         let buffer = buffer.id;
         if let Some(state) = &next.bar {
             let start = if trace::enabled() { trace::now() } else { 0 };
-            self.draw_bar(index, state, bar, ratio);
+            if empty {
+                self.draw_empty(index, state, ratio);
+            } else {
+                self.draw_bar(index, state, bar, ratio);
+            }
             trace!("bar drawn, {:.3} ms", (trace::now() - start) as f64 / 1e6);
         }
 
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|s| s.picture.empty != empty)
+        {
+            self.set_title();
+        }
         self.ack_configure();
         let surface = self.surface;
         if let Some(viewport) = self.viewport {

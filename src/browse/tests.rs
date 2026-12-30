@@ -480,8 +480,30 @@ fn removed_files_leave_the_list() {
     assert_eq!(shows(&mut f, Some(Nav::Last)), (5, 3, 4));
     f.browser.remove(&[5]);
     assert_eq!(shows(&mut f, None), (4, 2, 3));
+    assert!(!f.browser.is_gone());
     f.browser.remove(&[1, 3, 4]);
+    assert!(f.browser.is_gone());
     assert_eq!(shows(&mut f, Some(Nav::Next)), (4, 0, 0));
+    for nav in [Nav::Previous, Nav::First, Nav::Last, Nav::At(3)] {
+        assert_eq!(shows(&mut f, Some(nav)), (4, 0, 0));
+    }
+}
+
+#[test]
+fn only_broken_files_left_after_a_removal_is_gone() {
+    for pending in [false, true] {
+        let mut f = fixture(2, &[1], ROOMY, 1);
+        f.browser.drawn();
+        if pending {
+            f.browser.navigate(Nav::Next);
+        }
+        f.browser.remove(&[0]);
+        while f.browser.is_pending() {
+            f.wait();
+        }
+        f.browser.drawn();
+        assert!(f.browser.is_gone(), "pending: {pending}");
+    }
 }
 
 #[test]
