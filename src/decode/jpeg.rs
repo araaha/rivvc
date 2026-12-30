@@ -10,6 +10,7 @@ const PARAM_JPEGHEIGHT: c_int = 6;
 const PARAM_PRECISION: c_int = 7;
 const PARAM_COLORSPACE: c_int = 8;
 const PARAM_SCANLIMIT: c_int = 13;
+const PARAM_LOSSLESS: c_int = 15;
 const PARAM_MAXPIXELS: c_int = 24;
 const PF_BGRA: c_int = 8;
 const PF_CMYK: c_int = 11;
@@ -84,7 +85,7 @@ pub(super) fn decode(data: &[u8], min_long_side: Option<u32>) -> Result<Image, D
     }
     let handle = Handle(handle);
     // SAFETY: valid handle, and the input pointer and length come from a slice.
-    let (status, width, height, precision, colorspace) = unsafe {
+    let (status, width, height, precision, colorspace, lossless) = unsafe {
         tj3Set(handle.0, PARAM_SCANLIMIT, 500);
         tj3Set(handle.0, PARAM_MAXPIXELS, MAX_PIXELS as c_int);
         let status = tj3DecompressHeader(handle.0, data.as_ptr(), data.len());
@@ -94,6 +95,7 @@ pub(super) fn decode(data: &[u8], min_long_side: Option<u32>) -> Result<Image, D
             tj3Get(handle.0, PARAM_JPEGHEIGHT),
             tj3Get(handle.0, PARAM_PRECISION),
             tj3Get(handle.0, PARAM_COLORSPACE),
+            tj3Get(handle.0, PARAM_LOSSLESS),
         )
     };
     handle.check(status)?;
@@ -109,7 +111,9 @@ pub(super) fn decode(data: &[u8], min_long_side: Option<u32>) -> Result<Image, D
     let cmyk = matches!(colorspace, CS_CMYK | CS_YCCK);
     // TurboJPEG's TJSCALED: rounds up.
     let scaled = |side: u32, (num, denom): (u32, u32)| (side * num).div_ceil(denom);
-    let scale = min_long_side.and_then(|min| {
+    // Lossless images cannot be scaled: tj3SetScalingFactor still succeeds for
+    // them, but tj3Decompress8 then writes the full image.
+    let scale = min_long_side.filter(|_| lossless == 0).and_then(|min| {
         let long = width.max(height);
         SCALES.into_iter().find(|&s| scaled(long, s) >= min)
     });
@@ -118,8 +122,7 @@ pub(super) fn decode(data: &[u8], min_long_side: Option<u32>) -> Result<Image, D
             num: s.0 as c_int,
             denom: s.1 as c_int,
         };
-        // SAFETY: valid handle. It refuses lossless images, which then decode
-        // in full.
+        // SAFETY: valid handle of a lossy image.
         if unsafe { tj3SetScalingFactor(handle.0, factor) } == 0 {
             (width, height) = (scaled(width, s), scaled(height, s));
             len = width as usize * height as usize;

@@ -244,11 +244,34 @@ pub struct DiskCache {
     dir: PathBuf,
     /// In bytes; 0 disables the cache.
     limit: u64,
-    lock: Option<File>,
     files: Mutex<Option<Files>>,
     /// `flock` only excludes other open file descriptions, not other threads.
-    /// Holds the mtime of `dir` when it was last swept.
-    writer: Mutex<Option<(i64, i64)>>,
+    /// `None` if the cache is disabled.
+    writer: Option<Mutex<Writer>>,
+}
+
+struct Writer {
+    lock: File,
+    /// The mtime of `dir` when it was last swept.
+    swept: Option<(i64, i64)>,
+}
+
+/// A compressed thumbnail, ready to be written.
+pub(super) struct Encoded {
+    /// The colour JPEG followed by the alpha JPEG.
+    blob: Vec<u8>,
+    color_len: usize,
+}
+
+/// Creates `dir` and the lock file as needed.
+fn open_lock(dir: &Path) -> io::Result<File> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let path = dir.join("lock");
+    // Nobody can be locking something that is not a regular file.
+    if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+        remove(&path);
+    }
+    open_regular(&path, OpenOptions::new().create(true))
 }
 
 /// Releases the `flock`.
@@ -281,23 +304,17 @@ impl DiskCache {
     /// is read on first use, and a damaged one is rebuilt on the next write.
     pub fn open(dir: &Path, limit_mb: u64) -> io::Result<Self> {
         let limit = limit_mb.saturating_mul(1 << 20);
-        let lock = if limit == 0 {
+        let writer = if limit == 0 {
             None
         } else {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-            let path = dir.join("lock");
-            // Nobody can be locking something that is not a regular file.
-            if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
-                remove(&path);
-            }
-            Some(open_regular(&path, OpenOptions::new().create(true))?)
+            let lock = open_lock(dir)?;
+            Some(Mutex::new(Writer { lock, swept: None }))
         };
         Ok(Self {
             dir: dir.to_path_buf(),
             limit,
-            lock,
             files: Mutex::new(None),
-            writer: Mutex::new(None),
+            writer,
         })
     }
 
@@ -318,7 +335,7 @@ impl DiskCache {
 
     /// The entry for `stamp`, and the generation it belongs to.
     fn find(&self, stamp: &Stamp) -> Option<(Entry, Arc<File>, Arc<File>)> {
-        self.lock.as_ref()?;
+        self.writer.as_ref()?;
         let key = (stamp.dev, stamp.ino);
         let mut files = lock_mutex(&self.files);
         let hit = |f: &Option<Files>| {
@@ -371,9 +388,18 @@ impl DiskCache {
 
     /// Stores a thumbnail, as made by [`super::thumbnail`].
     pub fn put(&self, stamp: &Stamp, thumb: &Image) -> io::Result<()> {
-        let Some(lock) = &self.lock else {
-            return Ok(());
-        };
+        match self.encode(thumb)? {
+            Some(encoded) => self.write(stamp, &encoded),
+            None => Ok(()),
+        }
+    }
+
+    /// The part of [`Self::put`] that needs no lock. `None` if there is nothing
+    /// to store.
+    pub(super) fn encode(&self, thumb: &Image) -> io::Result<Option<Encoded>> {
+        if self.writer.is_none() {
+            return Ok(None);
+        }
         let Some((mut blob, alpha)) = jpeg::encode(thumb) else {
             return Err(io::Error::other("cannot compress thumbnail"));
         };
@@ -384,11 +410,36 @@ impl DiskCache {
         if color_len.max(alpha.len()) > MAX_BLOB as usize
             || blob.len() as u64 + 2 * RECORD > self.limit / 4 * 3
         {
-            return Ok(());
+            return Ok(None);
         }
+        Ok(Some(Encoded { blob, color_len }))
+    }
 
-        let mut swept = lock_mutex(&self.writer);
-        let _flock = Flock::new(lock)?;
+    /// Waits for other writers, and compacts when the cache is full.
+    pub(super) fn write(&self, stamp: &Stamp, encoded: &Encoded) -> io::Result<()> {
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        let Encoded { blob, color_len } = encoded;
+        let color_len = *color_len;
+        let alpha_len = blob.len() - color_len;
+
+        let mut writer = lock_mutex(writer);
+        let Writer { lock, swept } = &mut *writer;
+        // The directory may have been removed, and another process be locking a
+        // new file.
+        let _flock = loop {
+            let flock = Flock::new(lock)?;
+            let held = lock.metadata()?;
+            if fs::symlink_metadata(self.dir.join("lock"))
+                .is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino()))
+            {
+                break flock;
+            }
+            drop(flock);
+            *lock = open_lock(&self.dir)?;
+            *swept = None;
+        };
         let key = (stamp.dev, stamp.ino);
         {
             let mut files = lock_mutex(&self.files);
@@ -414,7 +465,7 @@ impl DiskCache {
             }
             let offset = f.data.metadata()?.len();
             // Data first: a record must never point at what is not there.
-            f.data.write_all_at(&blob, offset)?;
+            f.data.write_all_at(blob, offset)?;
             let len = f.index.metadata()?.len();
             let at = len.next_multiple_of(RECORD);
             // Pad over a torn record; zeros fail the checksum.
@@ -425,8 +476,8 @@ impl DiskCache {
                 size: stamp.size,
                 offset,
                 color_len: color_len as u32,
-                alpha_len: alpha.len() as u32,
-                data_sum: checksum(&blob),
+                alpha_len: alpha_len as u32,
+                data_sum: checksum(blob),
                 last_used: now(),
                 at,
             };

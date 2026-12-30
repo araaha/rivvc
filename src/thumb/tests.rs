@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -646,4 +647,92 @@ fn unusable_cache_dir_and_prompt_shutdown() {
     let t = Instant::now();
     drop(s);
     assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_locked_cache_holds_up_neither_thumbnails_nor_shutdown() {
+    let tmp = Temp::new();
+    let items = folder(&tmp, 20);
+    let cache = tmp.join("cache");
+    let s = scheduler(Some(cache.clone()), 64, Background::Folder);
+    let lock = OpenOptions::new()
+        .write(true)
+        .open(cache.join("lock"))
+        .unwrap();
+    // SAFETY: a valid descriptor.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    s.set_items(items.clone());
+    s.set_view(view(0..5, 0, Direction::Forward));
+    let start = Instant::now();
+    let mut ready = 0;
+    while ready < 20 {
+        ready += s.take().ready.len();
+        assert!(start.elapsed() < Duration::from_secs(30), "stuck");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The writes are still to be done.
+    assert!(!s.is_idle());
+    // SAFETY: a valid descriptor.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    drain(&s);
+    let disk = DiskCache::open(&cache, 64).unwrap();
+    for item in &items {
+        assert!(disk.contains(&Stamp::of(&item.path).unwrap()));
+    }
+    // SAFETY: a valid descriptor.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    s.set_items(folder(&tmp, 20));
+    s.invalidate(0);
+    std::thread::sleep(Duration::from_millis(100));
+    let at = Instant::now();
+    drop(s);
+    assert!(at.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_failed_write_is_not_decoded_again() {
+    let tmp = Temp::new();
+    let items = folder(&tmp, 30);
+    let cache = tmp.join("cache");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("lock"), "").unwrap();
+    let mode = |m| fs::set_permissions(&cache, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let s = scheduler(Some(cache.clone()), 1, Background::Folder);
+    s.set_items(items.clone());
+    s.set_view(view(0..2, 0, Direction::Forward));
+    assert!(drain(&s).failed.is_empty());
+    // Loading any of these again would now fail.
+    for item in &items[10..] {
+        fs::write(&item.path, "junk").unwrap();
+    }
+    s.set_view(view(0..2, 0, Direction::Backward));
+    let failed = drain(&s).failed;
+    mode(0o700);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert!(files(&cache, "index").is_empty());
+}
+
+#[test]
+fn a_removed_cache_is_recreated() {
+    let tmp = Temp::new();
+    let dir = tmp.join("cache");
+    let cache = DiskCache::open(&dir, 8).unwrap();
+    cache.put(&key(1), &noise(1)).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    cache.put(&key(2), &noise(2)).unwrap();
+    assert!(cache.get(&key(2)).is_some());
+    // A replaced lock file is the one that gets locked.
+    fs::remove_file(dir.join("lock")).unwrap();
+    let lock = fs::File::create(dir.join("lock")).unwrap();
+    // SAFETY: a valid descriptor.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    std::thread::scope(|scope| {
+        let put = scope.spawn(|| cache.put(&key(3), &noise(3)).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!put.is_finished());
+        // SAFETY: a valid descriptor.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+    });
+    assert!(cache.get(&key(3)).is_some());
 }

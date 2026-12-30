@@ -10,10 +10,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::JoinHandle;
 
+use super::cache::Encoded;
 use super::{DiskCache, Stamp, THUMB_SIZE, thumbnail};
-use crate::decode::{self, DecodeError, Image};
+use crate::decode::{self, DecodeError, Format, Image};
 
 /// Workers used for anything that is not on screen.
 const BACKGROUND_THREADS: usize = 4;
@@ -21,6 +21,12 @@ const BACKGROUND_THREADS: usize = 4;
 const MAX_OFFERS: usize = 2;
 /// The most a thumbnail can take.
 const LARGEST: usize = (THUMB_SIZE * THUMB_SIZE * 4) as usize;
+/// Compressed thumbnails waiting for the disk; further ones are not cached.
+const MAX_WRITES: usize = 256;
+/// Memory that concurrent decodes may take, unless one alone needs more.
+const DECODE_BUDGET: u64 = 2 << 30;
+/// Immediate retries of a visible file that changed while it was read.
+const STALE_RETRIES: u8 = 3;
 
 /// What to thumbnail beyond the visible cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -210,8 +216,11 @@ struct Slot {
     busy: bool,
     /// Set if it failed, holding the key of the contents if they are known.
     failed: Option<Option<Stamp>>,
-    /// Known to be in the disk cache.
+    /// Its thumbnail has been made, so it is not loaded again only to fill the
+    /// disk cache, even if writing to that failed.
     stored: bool,
+    /// Times in a row it changed while being read.
+    stale: u8,
 }
 
 struct State {
@@ -235,6 +244,10 @@ struct State {
     generation: u64,
     running: usize,
     running_background: usize,
+    /// Each made from the contents with that key.
+    writes: VecDeque<(Stamp, Encoded)>,
+    /// The writer is on one.
+    writing: bool,
     idle_signalled: bool,
     shutdown: bool,
 }
@@ -242,8 +255,100 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     work: Condvar,
+    write_work: Condvar,
+    decodes: DecodeBudget,
     event: File,
     disk: Option<DiskCache>,
+}
+
+/// Bounds the memory taken by the decodes running at once.
+struct DecodeBudget {
+    used: Mutex<u64>,
+    freed: Condvar,
+    limit: u64,
+}
+
+struct Reserved<'a>(&'a DecodeBudget, u64);
+
+impl DecodeBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            used: Mutex::new(0),
+            freed: Condvar::new(),
+            limit,
+        }
+    }
+
+    /// Waits until `bytes` fit; one decode may always run.
+    fn reserve(&self, bytes: u64) -> Reserved<'_> {
+        let used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let mut used = self
+            .freed
+            .wait_while(used, |u| *u > 0 && u.saturating_add(bytes) > self.limit)
+            .unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_add(bytes);
+        Reserved(self, bytes)
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        *self.0.used.lock().unwrap_or_else(|e| e.into_inner()) -= self.1;
+        self.0.freed.notify_all();
+    }
+}
+
+/// Roughly what decoding `data` for a thumbnail takes, going by its header.
+fn decode_cost(data: &[u8]) -> u64 {
+    let le = |at: usize, n: usize| {
+        data.get(at..at + n)
+            .map(|b| b.iter().rev().fold(0, |v, &b| v << 8 | u64::from(b)))
+    };
+    let be = |at: usize, n: usize| {
+        data.get(at..at + n)
+            .map(|b| b.iter().fold(0, |v, &b| v << 8 | u64::from(b)))
+    };
+    let size = match decode::sniff(data) {
+        Some(Format::Png) => be(16, 4).zip(be(20, 4)),
+        Some(Format::Gif) => le(6, 2).zip(le(8, 2)),
+        Some(Format::Webp) => match data.get(12..16) {
+            Some(b"VP8X") => le(24, 3).zip(le(27, 3)).map(|(w, h)| (w + 1, h + 1)),
+            Some(b"VP8 ") => le(26, 2)
+                .zip(le(28, 2))
+                .map(|(w, h)| (w & 0x3fff, h & 0x3fff)),
+            Some(b"VP8L") => le(21, 4).map(|v| ((v & 0x3fff) + 1, (v >> 14 & 0x3fff) + 1)),
+            _ => None,
+        },
+        Some(Format::Jpeg) => return data.len() as u64 + jpeg_cost(data),
+        None => return data.len() as u64,
+    };
+    // Unreadable headers go by the file size.
+    let pixels = size.map_or(data.len() as u64, |(w, h)| w.saturating_mul(h));
+    let pixels = pixels.min(decode::MAX_PIXELS as u64);
+    data.len() as u64 + pixels * 4
+}
+
+/// Baseline JPEGs are decoded scaled down and take next to nothing; other kinds
+/// hold the whole image.
+fn jpeg_cost(data: &[u8]) -> u64 {
+    let mut at = 2;
+    while let Some(&[0xff, marker, a, b]) = data.get(at..at + 4) {
+        match marker {
+            // A fill byte.
+            0xff => at += 1,
+            0xc0 | 0xc1 | 0xc9 => return 0,
+            0xc2 | 0xc3 | 0xc5..=0xc7 | 0xca | 0xcb | 0xcd..=0xcf => {
+                let Some(&[h0, h1, w0, w1]) = data.get(at + 5..at + 9) else {
+                    break;
+                };
+                let pixels = u64::from(u16::from_be_bytes([h0, h1]))
+                    * u64::from(u16::from_be_bytes([w0, w1]));
+                return pixels.min(decode::MAX_PIXELS as u64) * 4;
+            }
+            _ => at += 2 + usize::from(u16::from_be_bytes([a, b])),
+        }
+    }
+    0
 }
 
 enum Work {
@@ -406,7 +511,33 @@ impl State {
     }
 
     fn idle(&self) -> bool {
-        self.running == 0 && self.offers.is_empty() && self.plan.at(self.next).is_none()
+        self.running == 0
+            && self.writes.is_empty()
+            && !self.writing
+            && self.offers.is_empty()
+            && self.plan.at(self.next).is_none()
+    }
+
+    /// Frees the slot a load was on. The plan may have moved past it while it
+    /// was busy, so a visible one still without a thumbnail rewinds the plan.
+    /// Returns whether it did.
+    fn release(&mut self, job: &Job) -> bool {
+        let Some(&i) = self.index_of.get(&job.id) else {
+            return false;
+        };
+        let slot = &mut self.items[i];
+        if slot.generation != job.generation {
+            return false;
+        }
+        slot.busy = false;
+        let rewind = self.plan.rank(i).0 == 0
+            && slot.failed.is_none()
+            && slot.stale <= STALE_RETRIES
+            && !self.memory.contains_key(&slot.id);
+        if rewind {
+            self.next = 0;
+        }
+        rewind
     }
 
     /// The slot a job was made for, if it still means the same file.
@@ -445,28 +576,57 @@ impl Shared {
                 .unwrap_or_else(|_| Outcome::Failed("decoder panicked".into(), None));
             state = self.lock();
             let store = self.deliver(&mut state, &job, outcome);
-            if let Some((img, stamp)) = store {
-                // Delivered first: the screen need not wait for the disk.
-                drop(state);
-                let stored = self.disk.as_ref().is_some_and(|disk| {
-                    catch_unwind(AssertUnwindSafe(|| disk.put(&stamp, &img).is_ok()))
-                        .unwrap_or(false)
-                });
-                state = self.lock();
-                if let Some(slot) = state.slot_of(&job) {
-                    slot.stored = stored;
-                }
+            if matches!(job.work, Work::Load { .. }) && state.release(&job) {
+                self.work.notify_one();
             }
-            if matches!(job.work, Work::Load { .. })
-                && let Some(slot) = state.slot_of(&job)
+            if let Some((img, stamp)) = store
+                && let Some(disk) = &self.disk
             {
-                slot.busy = false;
+                // Delivered first: the screen need not wait for this.
+                drop(state);
+                let encoded = catch_unwind(AssertUnwindSafe(|| disk.encode(&img)));
+                state = self.lock();
+                // Never wait for the disk: it may be compacting or locked.
+                if let Ok(Ok(Some(encoded))) = encoded
+                    && state.writes.len() < MAX_WRITES
+                {
+                    state.writes.push_back((stamp, encoded));
+                    self.write_work.notify_one();
+                }
             }
             if matches!(job.work, Work::Offer(..)) {
                 state.offering = false;
             }
             state.running -= 1;
             state.running_background -= usize::from(job.background);
+        }
+    }
+
+    /// Writes to the disk cache, alone, so that only this thread ever waits.
+    fn writer(&self) {
+        let Some(disk) = &self.disk else { return };
+        let mut state = self.lock();
+        loop {
+            let Some((stamp, encoded)) = state.writes.pop_front() else {
+                if state.shutdown {
+                    return;
+                }
+                state = self
+                    .write_work
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            state.writing = true;
+            drop(state);
+            // A failure only means that it is not cached.
+            let _ = catch_unwind(AssertUnwindSafe(|| disk.write(&stamp, &encoded)));
+            state = self.lock();
+            state.writing = false;
+            if !state.idle_signalled && state.idle() {
+                state.idle_signalled = true;
+                self.signal();
+            }
         }
     }
 
@@ -485,18 +645,19 @@ impl Shared {
                     self.signal();
                 }
                 if let Some(slot) = state.slot_of(job) {
-                    slot.stored = !new;
+                    (slot.stored, slot.stale) = (true, 0);
                 }
                 // The key matches the contents even if the result is stale.
                 return new.then_some((img, stamp));
             }
             Outcome::Stored if current => {
                 if let Some(slot) = state.slot_of(job) {
-                    slot.stored = true;
+                    (slot.stored, slot.stale) = (true, 0);
                 }
-                // It came into view meanwhile: go back for the pixels.
-                if state.rank(job.id).0 == 0 {
-                    state.next = 0;
+            }
+            Outcome::Stale if current => {
+                if let Some(slot) = state.slot_of(job) {
+                    slot.stale = slot.stale.saturating_add(1);
                 }
             }
             Outcome::Failed(why, stamp) if current => {
@@ -539,13 +700,18 @@ impl Shared {
             }
         }
         let (result, stamp) = match read(&job.path) {
-            Ok(Some((data, stamp))) => (decode::decode_bytes_thumb(&data, THUMB_SIZE), stamp),
+            Ok(Some((data, stamp))) => {
+                let _reserved = self.decodes.reserve(decode_cost(&data));
+                // Shrunk while the full image is still accounted for.
+                let thumb = decode::decode_bytes_thumb(&data, THUMB_SIZE).map(|i| thumbnail(&i));
+                (thumb, stamp)
+            }
             Ok(None) => return Outcome::Stale,
             // Not remembered: the path may name another file by now.
             Err(e) => return Outcome::Failed(e.to_string(), None),
         };
         match result {
-            Ok(img) => Outcome::Thumb(Arc::new(thumbnail(&img)), stamp, true),
+            Ok(img) => Outcome::Thumb(Arc::new(img), stamp, true),
             Err(e) => {
                 let why = e.to_string();
                 // Running out of memory says nothing about the file.
@@ -589,7 +755,6 @@ fn read(path: &Path) -> Result<Option<(Vec<u8>, Stamp)>, DecodeError> {
 /// [`Scheduler::take`].
 pub struct Scheduler {
     shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
 }
 
 impl Scheduler {
@@ -625,26 +790,33 @@ impl Scheduler {
                 generation: 0,
                 running: 0,
                 running_background: 0,
+                writes: VecDeque::new(),
+                writing: false,
                 idle_signalled: true,
                 shutdown: false,
             }),
             work: Condvar::new(),
+            write_work: Condvar::new(),
+            decodes: DecodeBudget::new(DECODE_BUDGET),
             event,
             disk,
         });
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let mut scheduler = Self {
-            shared,
-            workers: Vec::with_capacity(threads),
-        };
-        for _ in 0..threads {
+        let scheduler = Self { shared };
+        if scheduler.shared.disk.is_some() {
             let shared = scheduler.shared.clone();
-            let spawned = std::thread::Builder::new()
+            std::thread::Builder::new()
+                .name("rivvc-cache".into())
+                .spawn(move || shared.writer())?;
+        }
+        for spawned in 0..threads {
+            let shared = scheduler.shared.clone();
+            let worker = std::thread::Builder::new()
                 .name("rivvc-thumb".into())
                 .spawn(move || shared.worker());
-            match spawned {
-                Ok(worker) => scheduler.workers.push(worker),
-                Err(e) if scheduler.workers.is_empty() => return Err(e),
+            match worker {
+                Ok(_) => {}
+                Err(e) if spawned == 0 => return Err(e),
                 Err(_) => break,
             }
         }
@@ -696,6 +868,7 @@ impl Scheduler {
                         busy: false,
                         failed,
                         stored: false,
+                        stale: 0,
                     }
                 }
             };
@@ -784,7 +957,7 @@ impl Scheduler {
         let generation = state.generation;
         let slot = &mut state.items[i];
         slot.generation = generation;
-        (slot.busy, slot.failed, slot.stored) = (false, None, false);
+        (slot.busy, slot.failed, slot.stored, slot.stale) = (false, None, false, 0);
         state.forget(id);
         state.offers.retain(|o| o.0 != id);
         state.batch.ready.retain(|r| r.0 != id);
@@ -834,11 +1007,95 @@ impl Scheduler {
 }
 
 impl Drop for Scheduler {
+    /// Does not wait: the threads finish what they are on and end by themselves.
+    /// The disk cache stays consistent if the process exits first.
     fn drop(&mut self) {
         self.shared.lock().shutdown = true;
         self.shared.work.notify_all();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        self.shared.write_work.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(len: u64) -> State {
+        let items: Vec<Slot> = (0..len)
+            .map(|id| Slot {
+                id,
+                path: Path::new("x").into(),
+                generation: 0,
+                busy: false,
+                failed: None,
+                stored: false,
+                stale: 0,
+            })
+            .collect();
+        State {
+            index_of: (0..len).map(|id| (id, id as usize)).collect(),
+            items,
+            view: View::default(),
+            background: Background::Folder,
+            plan: Plan::default(),
+            next: 0,
+            memory: HashMap::new(),
+            used: 0,
+            budget: usize::MAX,
+            offers: VecDeque::new(),
+            offering: false,
+            batch: Batch::default(),
+            broken: HashMap::new(),
+            generation: 0,
+            running: 0,
+            running_background: 0,
+            writes: VecDeque::new(),
+            writing: false,
+            idle_signalled: true,
+            shutdown: false,
         }
+    }
+
+    #[test]
+    fn a_visible_cell_skipped_while_busy_is_picked_again() {
+        let mut state = state(8);
+        state.replan();
+        let job = state.pick(false).unwrap();
+        assert_eq!(job.id, 0);
+        // The user scrolls onto it while it is still busy.
+        state.view.visible = 0..1;
+        state.replan();
+        while state.pick(false).is_some() {}
+        assert!(state.release(&job));
+        assert_eq!(state.pick(false).unwrap().id, 0);
+    }
+
+    #[test]
+    fn a_file_that_stays_stale_is_retried_a_few_times() {
+        let mut state = state(1);
+        state.view.visible = 0..1;
+        state.replan();
+        let mut picked = 0;
+        while let Some(job) = state.pick(false) {
+            picked += 1;
+            assert!(picked < 100);
+            state.items[0].stale += 1;
+            state.release(&job);
+        }
+        assert_eq!(picked, 1 + STALE_RETRIES);
+    }
+
+    #[test]
+    fn decodes_are_bounded_but_never_blocked_alone() {
+        let budget = DecodeBudget::new(10);
+        let alone = budget.reserve(100);
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| drop(budget.reserve(1)));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!next.is_finished());
+            drop(alone);
+        });
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x10\0\0\0\x10\0";
+        assert_eq!(decode_cost(png), png.len() as u64 + (4096 * 4096 * 4));
     }
 }
