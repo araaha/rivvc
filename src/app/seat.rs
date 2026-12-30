@@ -197,6 +197,7 @@ impl App {
             return;
         }
         let now = Instant::now();
+        self.message = None;
         let matches = self
             .engine
             .feed(&self.config.keys, Mode::Viewer, input, now);
@@ -250,7 +251,10 @@ impl App {
     /// frame.
     fn image_on_screen(&self) -> bool {
         self.browser.as_ref().is_some_and(|b| !b.is_pending())
-            && self.shown.is_some_and(|s| s.image == self.image_serial)
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|s| s.picture.image == self.image_serial)
             && self.frame.is_none()
     }
 
@@ -298,8 +302,10 @@ impl App {
             Action::FlipVertical => self.view.flip_vertical(),
             Action::ToggleAntialiasing => self.view.toggle_antialias(),
             Action::Exec(ref exec) => self.exec(exec),
+            Action::ToggleBar => self.toggle_bar(),
+            Action::Cancel => self.message = None,
             // Gallery, slideshow, marks and the rest do not exist yet.
-            _ => {}
+            _ => self.show_message("not implemented yet".into()),
         }
     }
 
@@ -319,7 +325,8 @@ impl App {
 
     /// Buffer pixels per logical one, along each axis.
     fn pixel_ratio(&self) -> (f64, f64) {
-        self.shown.map_or((1.0, 1.0), |s| {
+        self.shown.as_ref().map_or((1.0, 1.0), |s| {
+            let s = s.picture;
             let ratio = |b: u32, l: u32| f64::from(b) / f64::from(l);
             (
                 ratio(s.size.buffer.0, s.size.logical.0),
@@ -332,6 +339,12 @@ impl App {
         let (sx, sy) = self.pixel_ratio();
         // Without frames every scroll event stands alone.
         let framed = self.globals.seat.is_some_and(|s| s.version >= 5);
+        // The part of the window the image is in, in buffer pixels.
+        let area = self.shown.as_ref().map_or((0.0, f64::INFINITY), |s| {
+            let p = s.picture;
+            let top = f64::from(p.top);
+            (top, top + f64::from(p.size.buffer.1 - p.bar))
+        });
         let Some(pointer) = &mut self.pointer else {
             return Ok(());
         };
@@ -373,7 +386,10 @@ impl App {
                     });
                 } else if button == BTN_LEFT && pressed {
                     let x = pointer.at.0;
-                    let width = self.shown.map(|s| f64::from(s.size.logical.0));
+                    let shown = self.shown.as_ref();
+                    let width = shown.map(|s| f64::from(s.picture.size.logical.0));
+                    let on_image = (area.0..area.1).contains(&(pointer.at.1 * sy));
+                    let width = width.filter(|_| on_image);
                     if let Some(action) = width.and_then(|w| input::click(x, w)) {
                         self.act(&action, None);
                     }
@@ -384,11 +400,11 @@ impl App {
                 if args.uint()? == AXIS_VERTICAL {
                     pointer.wheel.axis(fixed(&mut args)?);
                     if !framed {
-                        self.scroll(sx, sy);
+                        self.scroll(sx, sy, area.0);
                     }
                 }
             }
-            event::POINTER_FRAME => self.scroll(sx, sy),
+            event::POINTER_FRAME => self.scroll(sx, sy, area.0),
             event::POINTER_AXIS_STOP => {
                 let _time = args.uint()?;
                 if args.uint()? == AXIS_VERTICAL {
@@ -411,12 +427,12 @@ impl App {
     }
 
     /// Zooms at the pointer by what the wheel moved.
-    fn scroll(&mut self, sx: f64, sy: f64) {
+    fn scroll(&mut self, sx: f64, sy: f64, top: f64) {
         let Some(pointer) = &mut self.pointer else {
             return;
         };
         let steps = pointer.wheel.frame();
-        let (x, y) = (pointer.at.0 * sx, pointer.at.1 * sy);
+        let (x, y) = (pointer.at.0 * sx, pointer.at.1 * sy - top);
         for _ in 0..steps.unsigned_abs() {
             // Scrolling up zooms in.
             if steps < 0 {

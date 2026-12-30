@@ -2,6 +2,7 @@
 
 mod exec;
 mod seat;
+mod status;
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -11,11 +12,13 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use rivvc::action::Action;
+use rivvc::bar::Position;
 use rivvc::browse::{Browser, Opened};
 use rivvc::config::Config;
 use rivvc::keymap::Engine;
 use rivvc::render::{self, CpuRenderer, Renderer};
 use rivvc::repeat::Repeat;
+use rivvc::text::{self, TextRenderer};
 use rivvc::view::{Placement, View};
 
 use crate::trace::{self, trace};
@@ -178,19 +181,32 @@ struct Size {
     buffer: (u32, u32),
 }
 
-/// What the latest committed frame shows.
+/// What the image area of a buffer holds.
 #[derive(Clone, Copy, PartialEq)]
-struct Shown {
+struct Picture {
     size: Size,
     /// `App::image_serial` at the time.
     image: u64,
     placement: Placement,
+    /// Height of the bar, and where the image area starts, in buffer pixels.
+    bar: u32,
+    top: u32,
+}
+
+/// What the latest committed frame shows.
+#[derive(Clone, PartialEq)]
+struct Shown {
+    picture: Picture,
+    /// `None` without a bar.
+    bar: Option<status::BarState>,
 }
 
 struct Buffer {
     id: u32,
     size: (u32, u32),
     map: Mapping,
+    /// What has been rendered into it, apart from the bar.
+    holds: Option<Picture>,
     /// Held by the compositor until `wl_buffer.release`.
     busy: bool,
 }
@@ -198,6 +214,7 @@ struct Buffer {
 /// What another thread has finished.
 enum Async {
     Ran(exec::Ran),
+    Font(Result<Box<TextRenderer>, text::Error>),
 }
 
 /// Hands results to the event loop and wakes it.
@@ -272,6 +289,13 @@ struct App {
     results: (mpsc::Sender<Async>, mpsc::Receiver<Async>),
     /// Readable when there are results; the end written to.
     wake: (UnixStream, UnixStream),
+
+    /// The bar's font, once loaded.
+    text: Option<Box<TextRenderer>>,
+    font_asked: bool,
+    /// Shown in the bar until the time.
+    message: Option<(String, Instant)>,
+    info: status::FileInfo,
 }
 
 /// Opens the window and runs until it is closed. `decoded` reaches the end of
@@ -328,9 +352,17 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         quit: false,
         results: mpsc::channel(),
         wake,
+        text: None,
+        font_asked: false,
+        message: None,
+        info: status::FileInfo::default(),
     };
     let mode = seat::view_mode(app.config.scale);
     app.view.set_zoom_policy(mode, app.config.viewer.keep_zoom);
+    // With a cached path this is done long before the window is configured.
+    if app.config.bar.visible {
+        app.load_font();
+    }
     app.conn
         .request(DISPLAY, request::DISPLAY_GET_REGISTRY)
         .uint(registry);
@@ -354,6 +386,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
             return Err(Error::Disconnected);
         }
         app.take_results();
+        app.expire_message();
         app.keys_tick();
         app.repeat_tick();
         let drew = app.draw()?;
@@ -432,11 +465,6 @@ impl App {
         Ok(self.conn.next_event(takes_fd)?)
     }
 
-    /// Failures are told to the user.
-    fn notify(&mut self, message: String) {
-        eprintln!("rivvc: {message}");
-    }
-
     fn sender(&mut self) -> Option<Sender> {
         match self.wake.1.try_clone() {
             Ok(wake) => Some(Sender {
@@ -456,6 +484,14 @@ impl App {
         while let Ok(result) = self.results.1.try_recv() {
             match result {
                 Async::Ran(ran) => self.ran(ran),
+                Async::Font(Ok(text)) => {
+                    if text.is_fallback() {
+                        let family = &self.config.font.family;
+                        eprintln!("rivvc: no font {family:?}, using another");
+                    }
+                    self.text = Some(text);
+                }
+                Async::Font(Err(e)) => eprintln!("rivvc: no status bar: {e}"),
             }
         }
     }
@@ -468,7 +504,9 @@ impl App {
         };
         let repeat = self.repeat.deadline().map(until);
         let keys = self.engine.deadline().map(until);
-        repeat.into_iter().chain(keys).min().unwrap_or(-1)
+        let message = self.message.as_ref().map(|&(_, at)| until(at));
+        let due = repeat.into_iter().chain(keys).chain(message);
+        due.min().unwrap_or(-1)
     }
 
     /// A failed write usually means a protocol error is waiting to be read.
@@ -606,8 +644,8 @@ impl App {
                     b.busy = false;
                 }
                 // Do not sit on the memory of an outgrown buffer.
-                if let Some(shown) = self.shown {
-                    self.destroy_stale_buffers(shown.size.buffer);
+                if let Some(shown) = &self.shown {
+                    self.destroy_stale_buffers(shown.picture.size.buffer);
                 }
             }
             (Interface::Seat, event::SEAT_CAPABILITIES) => {
@@ -846,13 +884,29 @@ impl App {
             return Ok(false);
         };
         let (w, h) = size.buffer;
-        self.view.set_window(w, h);
-        let next = Shown {
-            size,
-            image: self.image_serial,
-            placement: self.view.placement(),
+        let scale = self.scale();
+        let ratio = f64::from(scale) / 120.0;
+        let bar = if self.config.bar.visible {
+            self.bar_height(h, ratio)
+        } else {
+            0
         };
-        if self.shown == Some(next) {
+        let area = h - bar;
+        self.view.set_window(w, area);
+        let next = Shown {
+            picture: Picture {
+                size,
+                image: self.image_serial,
+                placement: self.view.placement(),
+                bar,
+                top: match self.config.bar.position {
+                    Position::Top => bar,
+                    Position::Bottom => 0,
+                },
+            },
+            bar: if bar > 0 { self.bar_state() } else { None },
+        };
+        if self.shown.as_ref() == Some(&next) {
             if self.ack.is_some() {
                 self.ack_configure();
                 self.conn.request(self.surface, request::SURFACE_COMMIT);
@@ -868,27 +922,38 @@ impl App {
         let Some(browser) = &self.browser else {
             return Ok(false);
         };
-        let scale = self.scale();
         let buffer = &mut self.buffers[index];
-        let start = if trace::enabled() { trace::now() } else { 0 };
-        trace!("render start {w}x{h}, scale {scale}/120");
-        let levels = browser.levels().map_or(&[][..], |l| l.as_slice());
-        self.renderer.render(
-            browser.image(),
-            levels,
-            &next.placement,
-            buffer.map.pixels_mut(),
-            w,
-            h,
-            // The window itself is opaque.
-            self.config.background | 0xff00_0000,
-        );
-        trace!(
-            "render end {w}x{h}, {:.3} ms",
-            (trace::now() - start) as f64 / 1e6
-        );
+        let picture = next.picture;
+        if buffer.holds != Some(picture) {
+            let start = if trace::enabled() { trace::now() } else { 0 };
+            trace!("render start {w}x{area}, scale {scale}/120");
+            let levels = browser.levels().map_or(&[][..], |l| l.as_slice());
+            let from = picture.top as usize * w as usize;
+            self.renderer.render(
+                browser.image(),
+                levels,
+                &picture.placement,
+                &mut buffer.map.pixels_mut()[from..],
+                w,
+                area,
+                // The window itself is opaque.
+                self.config.background | 0xff00_0000,
+            );
+            buffer.holds = Some(picture);
+            trace!(
+                "render end {w}x{area}, {:.3} ms",
+                (trace::now() - start) as f64 / 1e6
+            );
+        }
+        // The compositor already has this picture: only the bar differs.
+        let bar_only = self.shown.as_ref().is_some_and(|s| s.picture == picture);
         buffer.busy = true;
         let buffer = buffer.id;
+        if let Some(state) = &next.bar {
+            let start = if trace::enabled() { trace::now() } else { 0 };
+            self.draw_bar(index, state, bar, ratio);
+            trace!("bar drawn, {:.3} ms", (trace::now() - start) as f64 / 1e6);
+        }
 
         self.ack_configure();
         let surface = self.surface;
@@ -911,17 +976,25 @@ impl App {
             .uint(buffer)
             .int(0)
             .int(0);
-        let damage = if self.globals.compositor.is_some_and(|c| c.version >= 4) {
+        // Damage in buffer pixels appeared in version 4; before it, everything.
+        let buffers = self.globals.compositor.is_some_and(|c| c.version >= 4);
+        let damage = if buffers {
             request::SURFACE_DAMAGE_BUFFER
         } else {
             request::SURFACE_DAMAGE
         };
+        let (y, height) = if buffers && bar_only {
+            let y = if picture.top == 0 { area } else { 0 };
+            (y as i32, bar as i32)
+        } else {
+            (0, i32::MAX)
+        };
         self.conn
             .request(surface, damage)
             .int(0)
-            .int(0)
+            .int(y)
             .int(i32::MAX)
-            .int(i32::MAX);
+            .int(height);
         let frame = self.objects.create(Interface::Callback);
         self.conn
             .request(surface, request::SURFACE_FRAME)
@@ -1002,6 +1075,7 @@ impl App {
             id,
             size: (w, h),
             map,
+            holds: None,
             busy: false,
         })
     }
