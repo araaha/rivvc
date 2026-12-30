@@ -1,13 +1,13 @@
 //! Operations on the names of one opened directory. Every filesystem step of a
 //! rename goes through here, so that tests can make each of them fail.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What `lstat` tells about a name.
 #[derive(Clone, Copy)]
@@ -40,8 +40,15 @@ fn check(ret: libc::c_long) -> io::Result<()> {
     }
 }
 
+pub(super) fn list(path: &Path) -> io::Result<Vec<OsString>> {
+    std::fs::read_dir(path)?
+        .map(|e| Ok(e?.file_name()))
+        .collect()
+}
+
 pub(super) struct Dir {
     file: File,
+    path: PathBuf,
     unstable_inodes: bool,
 }
 
@@ -64,6 +71,7 @@ impl Dir {
         let unstable_inodes = forced_unstable_inodes() || has_unstable_inodes(&file);
         Ok(Dir {
             file,
+            path: path.to_path_buf(),
             unstable_inodes,
         })
     }
@@ -114,6 +122,12 @@ impl Dir {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// All names in the directory.
+    pub fn names(&self) -> io::Result<Vec<OsString>> {
+        step()?;
+        list(&self.path)
     }
 
     fn openat(&self, name: &OsStr, flags: libc::c_int) -> io::Result<File> {
@@ -171,6 +185,8 @@ impl Dir {
                 ) =>
             {
                 // The filesystem cannot do it atomically: check, then rename.
+                // A file that another program creates at `to` between the two
+                // is replaced; there is no way to prevent that here.
                 if self.stat(to)?.is_some() {
                     return Err(io::Error::from_raw_os_error(libc::EEXIST));
                 }

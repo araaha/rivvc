@@ -87,8 +87,14 @@ pub(super) fn bad_name(name: &OsStr) -> Option<&'static str> {
         Some("not a file name")
     } else if b.contains(&b'/') || b.contains(&0) {
         Some("contains a slash or NUL")
-    } else if b.starts_with(RESERVED) {
+    } else if b
+        .get(..RESERVED.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(RESERVED))
+    {
         Some("reserved for rivvc")
+    } else if b.starts_with(b".") {
+        // Only visible files are listed; a journal must not hide any.
+        Some("is hidden")
     } else {
         None
     }
@@ -107,16 +113,20 @@ pub(super) fn temp_name(nonce: u64, index: usize) -> OsString {
     format!("{TEMP_PREFIX}{nonce:016x}-{index}").into()
 }
 
-fn is_temp(name: &OsStr, index: usize) -> bool {
-    let Some(rest) = name.as_bytes().strip_prefix(TEMP_PREFIX.as_bytes()) else {
-        return false;
-    };
-    rest.len() > 17
+/// The index in a name of the form [`temp_name`] makes.
+pub(super) fn temp_index(name: &OsStr) -> Option<&[u8]> {
+    let rest = name.as_bytes().strip_prefix(TEMP_PREFIX.as_bytes())?;
+    let ours = rest.len() > 17
         && rest[..16]
             .iter()
             .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
         && rest[16] == b'-'
-        && rest[17..] == *index.to_string().as_bytes()
+        && rest[17..].iter().all(u8::is_ascii_digit);
+    ours.then(|| &rest[17..])
+}
+
+fn is_temp(name: &OsStr, index: usize) -> bool {
+    temp_index(name) == Some(index.to_string().as_bytes())
 }
 
 /// A number of three or more digits with the extension of `from`.
@@ -391,7 +401,15 @@ impl Journal {
         Ok(Some(Journal::new(entries, file, slot, seq)))
     }
 
-    fn check_ours(&self, dir: &Dir) -> io::Result<()> {
+    /// Whether the journal is known to be gone from its name, or replaced.
+    pub fn lost(&self, dir: &Dir) -> bool {
+        match (self.file.metadata(), dir.stat(NAME.as_ref())) {
+            (Ok(ours), Ok(there)) => there.is_none_or(|s| s.ino != ours.ino()),
+            _ => false,
+        }
+    }
+
+    pub fn check_ours(&self, dir: &Dir) -> io::Result<()> {
         let ino = self.file.metadata()?.ino();
         match dir.stat(NAME.as_ref())? {
             Some(s) if s.ino == ino => Ok(()),

@@ -1,8 +1,10 @@
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::super::dir::fault::{self, Crash, Plan};
@@ -59,6 +61,39 @@ impl Drop for Temp {
     }
 }
 
+/// How many tests each of the slow sweeps is split into, so that they run in
+/// parallel.
+const SHARDS: usize = 8;
+
+/// One part of a sweep: every [`SHARDS`]th case, counting from the `n`th.
+#[derive(Clone, Copy)]
+struct Shard(usize);
+
+impl Shard {
+    fn mine(self, n: usize) -> bool {
+        n % SHARDS == self.0
+    }
+}
+
+/// The tests that together are the sweep `$check`.
+macro_rules! sharded {
+    ($name:ident, $check:ident) => {
+        sharded!($name, $check, s0 0, s1 1, s2 2, s3 3, s4 4, s5 5, s6 6, s7 7);
+    };
+    ($name:ident, $check:ident, $($test:ident $i:literal),+) => {
+        mod $name {
+            // Else some cases would not be run.
+            const _: () = assert!([$($i),+].len() == super::SHARDS);
+            $(
+                #[test]
+                fn $test() {
+                    super::$check(super::Shard($i));
+                }
+            )+
+        }
+    };
+}
+
 fn os(b: &[u8]) -> OsString {
     OsString::from_vec(b.to_vec())
 }
@@ -111,7 +146,11 @@ impl Case {
         match result.unwrap_or_else(|e| panic!("{context}: {e}")) {
             Recovery::Clean => assert!(now == self.before || now == self.after, "{context}"),
             Recovery::Missing(files) => panic!("{context}: {files:?} not found"),
-            Recovery::RolledBack => assert_eq!(now, self.before, "{context}"),
+            Recovery::RolledBack(m) => {
+                assert_eq!(now, self.before, "{context}");
+                assert_eq!(m, self.mapping, "{context}");
+            }
+            Recovery::Stranded(files) => panic!("{context}: {files:?} stranded"),
             Recovery::Moved { moved, .. } => panic!("{context}: {moved:?} moved"),
             Recovery::Completed(m, missing) => {
                 assert!(missing.is_empty(), "{context}: {missing:?}");
@@ -224,10 +263,14 @@ fn renames_in_order() {
     }
 }
 
-#[test]
-fn every_failing_step_restores_everything() {
+sharded!(
+    every_failing_step_restores_everything,
+    check_every_failing_step
+);
+
+fn check_every_failing_step(shard: Shard) {
     for no_renameat2 in [false, true] {
-        for n in 1.. {
+        for n in (1..).filter(|&n| shard.mine(n)) {
             let case = rich();
             let plan = Plan {
                 no_renameat2,
@@ -246,10 +289,14 @@ fn every_failing_step_restores_everything() {
     }
 }
 
-#[test]
-fn a_crash_after_any_step_is_recoverable() {
+sharded!(
+    a_crash_after_any_step_is_recoverable,
+    check_a_crash_after_any_step
+);
+
+fn check_a_crash_after_any_step(shard: Shard) {
     for no_renameat2 in [false, true] {
-        for n in 1.. {
+        for n in (1..).filter(|&n| shard.mine(n)) {
             let case = rich();
             let plan = Plan {
                 no_renameat2,
@@ -283,10 +330,11 @@ fn interrupt_recovery(setup: impl Fn() -> Case, context: &str) {
     }
 }
 
-#[test]
-fn recovery_can_be_interrupted() {
+sharded!(recovery_can_be_interrupted, check_interrupted_recovery);
+
+fn check_interrupted_recovery(shard: Shard) {
     let total = run(Plan::default(), || rich().rename()).1;
-    for n in 1..=total {
+    for n in (1..=total).filter(|&n| shard.mine(n)) {
         let setup = || {
             let case = rich();
             run(crashing(n), || case.rename());
@@ -319,8 +367,12 @@ fn shape(case: &Case) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
-#[test]
-fn crashes_during_rollback_are_recoverable() {
+sharded!(
+    crashes_during_rollback_are_recoverable,
+    check_crashes_during_rollback
+);
+
+fn check_crashes_during_rollback(shard: Shard) {
     // Recovery is interrupted once for each state a crash can leave.
     let mut states = HashSet::new();
     for f in 1.. {
@@ -345,7 +397,8 @@ fn crashes_during_rollback_are_recoverable() {
             if !died {
                 break;
             }
-            if new {
+            // Every shard finds the same states in the same order.
+            if new && shard.mine(states.len()) {
                 interrupt_recovery(|| setup().0, &format!("failure at {f}, crash at {c}"));
             }
         }
@@ -371,10 +424,11 @@ fn assert_all_present(case: &Case, now: &Snapshot, context: &str) {
     }
 }
 
-/// Another program creates a file at a name we use, before any step, also
-/// while a failure is being rolled back.
-#[test]
-fn files_of_others_are_never_replaced() {
+// Another program creates a file at a name we use, before any step, also
+// while a failure is being rolled back.
+sharded!(files_of_others_are_never_replaced, check_files_of_others);
+
+fn check_files_of_others(shard: Shard) {
     let victims: [&[u8]; 6] = [
         b"001",
         b"002",
@@ -384,10 +438,12 @@ fn files_of_others_are_never_replaced() {
         journal::NAME.as_bytes(),
     ];
     let total = run(Plan::default(), || small().rename()).1;
+    static ASIDE: AtomicUsize = AtomicUsize::new(0);
+    static DONE: AtomicUsize = AtomicUsize::new(0);
     let mut aside = 0;
     for victim in victims {
         for fail_at in [None].into_iter().chain((1..=total).map(Some)) {
-            for m in 1.. {
+            for m in (1..).filter(|&m| shard.mine(m)) {
                 let case = small();
                 let path = case.dir.0.clone();
                 let created = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -457,7 +513,8 @@ fn files_of_others_are_never_replaced() {
                     Recovery::Clean => {
                         assert!(now == case.before || now == case.after, "{context}")
                     }
-                    Recovery::RolledBack => assert_eq!(now, case.before, "{context}"),
+                    Recovery::RolledBack(_) => assert_eq!(now, case.before, "{context}"),
+                    Recovery::Stranded(files) => panic!("{context}: {files:?} stranded"),
                     Recovery::Completed(..) => assert_eq!(now, case.after, "{context}"),
                     // A file was moved aside while the stranger kept another
                     // at its name.
@@ -471,7 +528,16 @@ fn files_of_others_are_never_replaced() {
             }
         }
     }
-    assert!(aside > 0, "no blocked rollback was exercised");
+    // Not every part need come across one.
+    ASIDE.fetch_add(aside, Ordering::SeqCst);
+    // The last part to finish sees what all have come across. Run alone, a
+    // part does not check this.
+    if DONE.fetch_add(1, Ordering::SeqCst) == SHARDS - 1 {
+        assert!(
+            ASIDE.load(Ordering::SeqCst) > 0,
+            "no blocked rollback was exercised"
+        );
+    }
 }
 
 /// Another program saves over a source, as editors do.
@@ -971,12 +1037,18 @@ fn fat(plan: Plan) -> Plan {
     }
 }
 
-#[test]
-fn recovery_on_fat_survives_new_inodes() {
+sharded!(recovery_on_fat_survives_new_inodes, check_fat_new_inodes);
+
+fn check_fat_new_inodes(shard: Shard) {
     let total = run(fat(Plan::default()), || twins().rename()).1;
     for n in 1..=total {
         // Also a failing rename, so that rollbacks are interrupted too.
-        for fail_at in [None].into_iter().chain((1..n).map(Some)) {
+        let fails = [None].into_iter().chain((1..n).map(Some));
+        // The work grows with `n`, so deal out the pairs.
+        for (i, fail_at) in fails.enumerate() {
+            if !shard.mine(n + i) {
+                continue;
+            }
             for k in 1.. {
                 let case = twins();
                 let plan = Plan {
@@ -1102,7 +1174,8 @@ fn a_killed_process_is_recoverable() {
         child.wait().unwrap();
         match recover(&t.0).unwrap() {
             Recovery::Clean => seen[0] += 1,
-            Recovery::RolledBack => seen[1] += 1,
+            Recovery::RolledBack(_) => seen[1] += 1,
+            Recovery::Stranded(files) => panic!("round {round}: {files:?} stranded"),
             Recovery::Completed(..) => seen[2] += 1,
             Recovery::Missing(files) => panic!("round {round}: {files:?} not found"),
             Recovery::Moved { moved, .. } => panic!("round {round}: {moved:?} moved"),
@@ -1216,7 +1289,7 @@ fn a_finished_rename_is_not_rolled_back() {
 
 /// On FAT a power cut can leave a file under both names of a rename.
 #[test]
-fn a_file_under_two_names_is_reported_with_both() {
+fn a_file_under_two_names_gets_a_visible_one() {
     let case = crashed(twins, crashing, |c| hidden(c) == 3);
     let temp = case.dir.snapshot().into_keys().find(is_temp_name).unwrap();
     let dir = Dir::open(&case.dir.0).unwrap();
@@ -1225,11 +1298,15 @@ fn a_file_under_two_names_is_reported_with_both() {
     fs::hard_link(case.dir.path(&temp), case.dir.path(from)).unwrap();
     drop(dir);
     let result = run(fat(Plan::default()), || case.recover()).0.unwrap();
-    let Err(e @ Error::Incomplete { .. }) = result else {
+    let Ok(Recovery::Moved { moved, missing }) = result else {
         panic!("{result:?}");
     };
-    let text = e.to_string();
-    assert!(text.contains(&format!("{temp:?} and {from:?}")), "{text}");
+    // Its target is taken as well, so it gets another name.
+    assert!(missing.is_empty());
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(&moved[0].from, from);
+    assert!(case.dir.path(&moved[0].to).exists(), "{moved:?}");
+    assert_eq!(hidden(&case), 0);
 }
 
 #[test]
@@ -1251,4 +1328,603 @@ fn other_names() {
     assert_eq!(name(b".hidden", 255), "hidden-1");
     assert_eq!(name("\u{e9}\u{e9}.p".as_bytes(), 7), "\u{e9}-1.p");
     assert_eq!(name(&[b'n'; 255], 255).len(), 255);
+}
+
+fn say<T: std::fmt::Debug>(r: &Result<T, Error>) -> String {
+    match r {
+        Ok(r) => format!("{r:?}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Deletes the journal before step `m`; tells whether it was there.
+fn deleting(case: &Case, m: usize) -> (Plan, Rc<Cell<bool>>) {
+    let path = case.dir.path(journal::NAME);
+    let hit = Rc::new(Cell::new(false));
+    let report = hit.clone();
+    let act = move || report.set(fs::remove_file(path).is_ok());
+    let plan = Plan {
+        meddle: Some((m, Box::new(act))),
+        ..Plan::default()
+    };
+    (plan, hit)
+}
+
+#[test]
+fn a_journal_deleted_during_a_rename_hides_nothing() {
+    for m in 1.. {
+        let case = small();
+        let (plan, hit) = deleting(&case, m);
+        let (result, steps) = run(plan, || case.rename());
+        if steps < m {
+            break;
+        }
+        if !hit.get() {
+            continue;
+        }
+        let now = case.dir.snapshot();
+        match result.unwrap() {
+            Ok(_) => assert_eq!(now, case.after, "step {m}"),
+            Err(e) => assert_eq!(now, case.before, "step {m}: {e}"),
+        }
+    }
+}
+
+#[test]
+fn a_journal_replaced_during_a_rename_is_left_alone() {
+    // The last sync comes after removing the journal. Between the check that it
+    // is ours and that, a replacement cannot be told: the one step left out.
+    let case = small();
+    let unlink = run(Plan::default(), || case.rename()).1 - 1;
+    for m in (1..).filter(|&m| m != unlink) {
+        let case = small();
+        let path = case.dir.path(journal::NAME);
+        let new = case.dir.path("new");
+        let hit = Rc::new(Cell::new(false));
+        let report = hit.clone();
+        let act = move || {
+            if path.exists() {
+                fs::write(&new, b"stranger").unwrap();
+                fs::rename(new, path).unwrap();
+                report.set(true);
+            }
+        };
+        let plan = Plan {
+            meddle: Some((m, Box::new(act))),
+            ..Plan::default()
+        };
+        let (result, steps) = run(plan, || case.rename());
+        if steps < m {
+            break;
+        }
+        if !hit.get() {
+            continue;
+        }
+        let mut now = case.dir.snapshot();
+        let stranger = now.remove(OsStr::new(journal::NAME));
+        let stranger = stranger.unwrap_or_else(|| panic!("step {m}: deleted"));
+        assert_eq!(stranger.1, b"stranger", "step {m}");
+        match result.unwrap() {
+            Ok(_) => assert_eq!(now, case.after, "step {m}"),
+            Err(e) => assert_eq!(now, case.before, "step {m}: {e}"),
+        }
+    }
+}
+
+/// The journal goes and then something else fails for good.
+#[test]
+fn a_rollback_without_its_journal_does_not_claim_to_keep_it() {
+    let total = run(Plan::default(), || small().rename()).1;
+    for m in 1..=total {
+        for from in m..=total + 20 {
+            let case = small();
+            let (mut plan, hit) = deleting(&case, m);
+            plan.full_from = Some(from);
+            plan.full_in_place = true;
+            let result = run(plan, || case.rename()).0.unwrap();
+            if let Err(e @ Error::Incomplete { .. }) = result
+                && hit.get()
+                && !case.dir.path(journal::NAME).exists()
+            {
+                assert!(!e.to_string().contains("kept"), "{m} {from}: {e}");
+            }
+        }
+    }
+}
+
+sharded!(
+    a_journal_deleted_during_recovery_hides_nothing,
+    check_journal_deleted_in_recovery
+);
+
+fn check_journal_deleted_in_recovery(shard: Shard) {
+    let total = run(Plan::default(), || small().rename()).1;
+    for c in (1..=total).filter(|&c| shard.mine(c)) {
+        for m in 1.. {
+            let case = small();
+            run(crashing(c), || case.rename());
+            let before = hidden(&case);
+            let (plan, hit) = deleting(&case, m);
+            let (result, steps) = run(plan, || case.recover());
+            if steps < m {
+                break;
+            }
+            if !hit.get() {
+                continue;
+            }
+            // Gone before it was read, the files stay as they were and are
+            // named; after that, none is left hidden.
+            let text = say(&result.unwrap());
+            let now = case.dir.snapshot();
+            assert!(hidden(&case) <= before, "crash {c} step {m}: {text}");
+            for name in now.keys().filter(|n| is_temp_name(n)) {
+                let name = name.to_str().unwrap();
+                assert!(text.contains(name), "crash {c} step {m}: {text}");
+            }
+        }
+    }
+}
+
+// Someone takes an original name; recovery is killed or fails at step k, then
+// runs again: it says where the file is.
+sharded!(
+    a_file_moved_aside_stays_reported,
+    check_interrupted_move_aside
+);
+
+fn check_interrupted_move_aside(shard: Shard) {
+    let total = run(Plan::default(), || small().rename()).1;
+    for (kind, fault) in [crashing as fn(usize) -> Plan, failing]
+        .into_iter()
+        .enumerate()
+    {
+        for c in (1..=total).filter(|&c| shard.mine(c)) {
+            for k in 1.. {
+                let case = small();
+                run(crashing(c), || case.rename());
+                if case.dir.path("c").exists() || hidden(&case) == 0 {
+                    break;
+                }
+                case.dir.write(b"c", b"stranger");
+                let (first, steps) = run(fault(k), || case.recover());
+                if steps < k {
+                    break;
+                }
+                if matches!(first, Some(Ok(_))) {
+                    continue;
+                }
+                // Killed after the journal was done with: nothing to go by.
+                if !case.dir.path(journal::NAME).exists() {
+                    continue;
+                }
+                let r = case.recover();
+                let three = case
+                    .dir
+                    .snapshot()
+                    .into_iter()
+                    .find(|(_, v)| v.1 == b"three")
+                    .unwrap()
+                    .0;
+                let at = three.to_str().unwrap();
+                assert!(say(&r).contains(at), "{kind} {c} {k}: {}, at {at}", say(&r));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_corrupt_or_lost_journal_names_the_hidden_files() {
+    for lost in [false, true] {
+        let case = crashed(small, crashing, |c| hidden(c) == 3);
+        let path = case.dir.path(journal::NAME);
+        if lost {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::write(&path, b"").unwrap();
+        }
+        let text = say(&case.recover());
+        for name in case.dir.snapshot().keys().filter(|n| is_temp_name(n)) {
+            assert!(text.contains(name.to_str().unwrap()), "{lost}: {text}");
+        }
+    }
+}
+
+/// As on a read-only mount.
+#[test]
+fn a_failing_recovery_names_the_hidden_files() {
+    let case = crashed(small, crashing, |c| hidden(c) == 3);
+    // Open, lock, stat and then the journal cannot be opened.
+    let result = run(failing(4), || case.recover()).0.unwrap();
+    let Err(Error::Stranded { cause, files }) = result else {
+        panic!("{result:?}");
+    };
+    assert!(matches!(*cause, Error::Io(_)), "{cause:?}");
+    assert_eq!(files.len(), 3);
+    case.check_recovery("after the failure");
+}
+
+#[test]
+fn a_crafted_journal_cannot_hide_files() {
+    let t = Temp::new();
+    t.write(b"001.jpg", b"photo");
+    t.write(b"x.jpg", b"other");
+    let stat = |n: &str| {
+        let m = fs::metadata(t.path(n)).unwrap();
+        (m.size(), m.mtime() * 1_000_000_000 + m.mtime_nsec())
+    };
+    let mut a = entry(Phase::Two, 1, b".gone.jpg", b"001.jpg", 0);
+    (a.size, a.mtime_ns) = stat("001.jpg");
+    let mut b = entry(Phase::One, 2, b"x.jpg", b"002.jpg", 1);
+    (b.size, b.mtime_ns) = stat("x.jpg");
+    t.write(journal::NAME.as_bytes(), &encode_for_test(&[a, b]));
+    let before = t.snapshot();
+    let result = run(fat(Plan::default()), || recover(&t.0)).0.unwrap();
+    assert!(matches!(result, Err(Error::BadJournal(_))), "{result:?}");
+    assert_eq!(t.snapshot(), before);
+}
+
+#[test]
+fn hidden_and_reserved_names_are_refused() {
+    let t = Temp::new();
+    for name in [&b".a.png"[..], b".RIVVC-x", b".Rivvc-rename.journal"] {
+        t.write(name, b"x");
+        refused(&t, &[name]);
+    }
+}
+
+#[test]
+fn a_copy_at_the_original_name_does_not_keep_a_file_hidden() {
+    let case = crashed(
+        small,
+        |n| fat(crashing(n)),
+        |c| {
+            hidden(c) == 2
+                && c.dir.path("001").exists()
+                && !c.dir.path("002").exists()
+                && fs::read(c.dir.path("001")).unwrap() == b"two"
+        },
+    );
+    let time = fs::metadata(case.dir.path("001")).unwrap().modified();
+    fs::copy(case.dir.path("001"), case.dir.path("002")).unwrap();
+    let copy = fs::File::options()
+        .write(true)
+        .open(case.dir.path("002"))
+        .unwrap();
+    copy.set_modified(time.unwrap()).unwrap();
+    let result = run(fat(Plan::default()), || case.recover()).0.unwrap();
+    assert_eq!(hidden(&case), 0, "{}", say(&result));
+    let again = run(fat(Plan::default()), || case.recover()).0.unwrap();
+    assert_eq!(again.unwrap(), Recovery::Clean);
+}
+
+// Someone does something to some name before every step of rename (phase 0)
+// or of recover after a crash (1, 2).
+sharded!(whatever_another_program_does_is_reported, check_meddling);
+
+fn check_meddling(shard: Shard) {
+    let mut kinds: BTreeMap<String, String> = BTreeMap::new();
+    for fatty in [false, true] {
+        let mk = |p: Plan| if fatty { fat(p) } else { p };
+        let total = run(mk(Plan::default()), || small().rename()).1;
+        for (o, op) in ["create", "delete", "replace", "rename"]
+            .into_iter()
+            .enumerate()
+        {
+            for victim in 0..7usize {
+                for phase in 0..3usize {
+                    if !shard.mine(o + 4 * (victim + 7 * phase) + victim) {
+                        continue;
+                    }
+                    for m in 1.. {
+                        let case = small();
+                        if phase > 0 {
+                            let at = if phase == 1 { total / 2 } else { total - 6 };
+                            run(mk(crashing(at)), || case.rename());
+                        }
+                        let dir = case.dir.0.clone();
+                        let did = Rc::new(RefCell::new(false));
+                        let d = did.clone();
+                        let act = move || {
+                            let temps: Vec<_> = fs::read_dir(&dir)
+                                .unwrap()
+                                .map(|e| e.unwrap().file_name())
+                                .filter(is_temp_name)
+                                .collect();
+                            let name: OsString = match victim {
+                                0 => "001".into(),
+                                1 => "002".into(),
+                                2 => "003".into(),
+                                3 => "c".into(),
+                                n => match temps.get(n - 4) {
+                                    Some(t) => t.clone(),
+                                    None => return,
+                                },
+                            };
+                            let p = dir.join(&name);
+                            let exists = p.exists();
+                            *d.borrow_mut() = match op {
+                                "create" if !exists => fs::write(&p, b"stranger").is_ok(),
+                                "delete" if exists => fs::remove_file(&p).is_ok(),
+                                "replace" if exists => {
+                                    let s = dir.join("s");
+                                    fs::write(&s, b"stranger").unwrap();
+                                    fs::rename(&s, &p).is_ok()
+                                }
+                                "rename" if exists => fs::rename(&p, dir.join("elsewhere")).is_ok(),
+                                _ => false,
+                            };
+                        };
+                        let plan = mk(Plan {
+                            meddle: Some((m, Box::new(act))),
+                            ..Plan::default()
+                        });
+                        let (text, steps) = if phase == 0 {
+                            let (r, s) = run(plan, || case.rename());
+                            (say(&r.unwrap()), s)
+                        } else {
+                            let (r, s) = run(plan, || case.recover());
+                            (say(&r.unwrap()), s)
+                        };
+                        if steps < m {
+                            break;
+                        }
+                        if !*did.borrow() {
+                            continue;
+                        }
+                        let snap = case.dir.snapshot();
+                        let ctx = format!("fat={fatty} {op} victim{victim} phase{phase}");
+                        let mut note = |s: &str| {
+                            let n = kinds.entry(format!("{ctx}: {s}")).or_insert_with(|| {
+                                format!("step {m}: {text} {:?}", contents(&snap))
+                            });
+                            n.truncate(600);
+                        };
+                        let gone = case
+                            .before
+                            .values()
+                            .filter(|v| !snap.values().any(|w| w.1 == v.1))
+                            .count();
+                        if gone > usize::from(op == "delete" || op == "replace") {
+                            note("LOST");
+                        }
+                        if (op == "create" || op == "replace")
+                            && !snap.values().any(|w| w.1 == b"stranger")
+                        {
+                            note("STRANGER LOST");
+                        }
+                        for (name, v) in &snap {
+                            let told = text.contains(name.to_str().unwrap());
+                            if is_temp_name(name) && !told {
+                                note("HIDDEN UNNAMED");
+                            }
+                            if let Some((orig, _)) = case.before.iter().find(|(_, w)| w.1 == v.1)
+                                && orig != name
+                                && case.after.get(name).is_none_or(|w| w.1 != v.1)
+                                && name != "elsewhere"
+                                && !told
+                            {
+                                note("DISPLACED UNNAMED");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(kinds.is_empty(), "{kinds:#?}");
+}
+
+// A stranger appears or a file goes, rename crashes, recovery crashes twice,
+// then runs: nothing is lost and everything hidden is named.
+sharded!(a_stranger_and_three_crashes, check_three_crashes);
+
+fn check_three_crashes(shard: Shard) {
+    for fatty in [false, true] {
+        let mk = |p: Plan| if fatty { fat(p) } else { p };
+        let total = run(mk(Plan::default()), || small().rename()).1;
+        for victim in ["001", "002", "003", "c"] {
+            for del in [false, true] {
+                let crashes = (total / 3..=total).step_by(2).enumerate();
+                for (_, c) in crashes.filter(|&(i, _)| shard.mine(i)) {
+                    for k in (6..70).step_by(5) {
+                        for k2 in (8..70).step_by(9) {
+                            let case = small();
+                            run(mk(crashing(c)), || case.rename());
+                            let p = case.dir.path(victim);
+                            let mut deleted = false;
+                            if del {
+                                deleted = fs::remove_file(&p).is_ok();
+                            } else if !p.exists() {
+                                fs::write(&p, b"stranger").unwrap();
+                            }
+                            run(mk(crashing(k)), || case.recover());
+                            run(mk(crashing(k2)), || case.recover());
+                            let r = run(mk(Plan::default()), || case.recover()).0.unwrap();
+                            let text = r.map_or_else(|e| e.to_string(), |r| format!("{r:?}"));
+                            let snap = case.dir.snapshot();
+                            let gone = case
+                                .before
+                                .values()
+                                .filter(|v| !snap.values().any(|w| w.1 == v.1))
+                                .count();
+                            let unnamed = snap
+                                .keys()
+                                .any(|n| is_temp_name(n) && !text.contains(n.to_str().unwrap()));
+                            assert!(
+                                gone <= usize::from(deleted) && !unnamed,
+                                "fat={fatty} {victim} del={del} {c} {k} {k2}: {text} {:?}",
+                                contents(&snap)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Threads rename, plan and recover through two paths.
+#[test]
+fn concurrent_callers_by_two_paths() {
+    let t = Temp::new();
+    for i in 0..40 {
+        t.write(format!("f{i}.png").as_bytes(), format!("{i}").as_bytes());
+    }
+    let link = t.0.with_extension("link");
+    let _ = fs::remove_file(&link);
+    symlink(&t.0, &link).unwrap();
+    std::thread::scope(|s| {
+        for id in 0..6usize {
+            let path = if id % 2 == 0 {
+                t.0.clone()
+            } else {
+                link.clone()
+            };
+            s.spawn(move || {
+                for round in 0..200usize {
+                    let mut names: Vec<OsString> = fs::read_dir(&path)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name())
+                        .filter(|n| !n.as_bytes().starts_with(b"."))
+                        .collect();
+                    names.sort();
+                    if !names.is_empty() {
+                        let n = names.len();
+                        names.rotate_left((id * 7 + round) % n);
+                    }
+                    match id % 3 {
+                        0 => {
+                            let r = rename(&path, &names);
+                            assert!(
+                                !matches!(r, Err(Error::Incomplete { .. } | Error::Missing { .. })),
+                                "{r:?}"
+                            );
+                        }
+                        1 => {
+                            let _ = plan(&path, &names);
+                            let _ = rename(&path, &names);
+                        }
+                        _ => {
+                            let r = recover(&path);
+                            assert!(matches!(r, Ok(Recovery::Clean) | Err(Error::Busy)), "{r:?}");
+                        }
+                    }
+                }
+            });
+        }
+    });
+    fs::remove_file(&link).unwrap();
+    let snap = t.snapshot();
+    assert_eq!(snap.len(), 40);
+    assert_eq!(
+        snap.values()
+            .map(|v| v.1.clone())
+            .collect::<HashSet<_>>()
+            .len(),
+        40
+    );
+}
+
+/// On FAT another file may look like one that was deleted.
+#[test]
+fn a_look_alike_of_a_moved_aside_file_keeps_the_journal() {
+    // All hidden, and none yet on the way to its target.
+    let case = crashed(twins, crashing, |c| {
+        let dir = Dir::open(&c.dir.0).unwrap();
+        let entries = Journal::read(&dir).ok().flatten().unwrap().entries;
+        hidden(c) == 3 && entries.iter().all(|e| e.phase == Phase::One)
+    });
+    let c = case.before[OsStr::new("c")].2;
+    let (temp, _) = (case.dir.snapshot().into_iter())
+        .find(|(_, v)| v.2 == c)
+        .unwrap();
+    fs::remove_file(case.dir.path(temp)).unwrap();
+    case.dir.write(b"c-1", b"SIX");
+    set_mtime(&case.dir.path("c-1"));
+    let result = run(fat(Plan::default()), || case.recover()).0.unwrap();
+    assert!(matches!(result, Ok(Recovery::Moved { .. })), "{result:?}");
+    assert!(case.dir.path("rivvc-rename.journal.bak").exists());
+}
+
+/// The journal is moved away, the rename is undone, and the journal returns.
+#[test]
+fn a_returned_journal_of_an_undone_rename_reports_a_rollback() {
+    let total = run(Plan::default(), || small().rename()).1;
+    let mut seen = 0;
+    for m in 1..total {
+        for f in m + 1..total {
+            let case = small();
+            let journal = case.dir.path(journal::NAME);
+            let away = case.dir.path("away");
+            let (from, to) = (journal.clone(), away.clone());
+            let plan = Plan {
+                fail_at: Some(f),
+                meddle: Some((m, Box::new(move || drop(fs::rename(from, to))))),
+                ..Plan::default()
+            };
+            let result = run(plan, || case.rename()).0.unwrap();
+            if result.is_ok() || !away.exists() {
+                continue;
+            }
+            fs::rename(&away, &journal).unwrap();
+            let mut now = case.dir.snapshot();
+            now.remove(OsStr::new(journal::NAME));
+            if now == case.before {
+                let recovery = case.recover().unwrap();
+                assert_eq!(
+                    recovery,
+                    Recovery::RolledBack(case.mapping.clone()),
+                    "{m} {f}"
+                );
+                assert_eq!(case.dir.snapshot(), case.before, "{m} {f}");
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 0);
+}
+
+#[test]
+fn a_rename_undone_without_its_journal_is_a_plain_failure() {
+    let total = run(Plan::default(), || small().rename()).1;
+    let mut seen = 0;
+    for m in 1..=total {
+        for f in m..=total + 20 {
+            let case = small();
+            let (mut plan, hit) = deleting(&case, m);
+            plan.fail_at = Some(f);
+            let result = run(plan, || case.rename()).0.unwrap();
+            if let Err(e) = result
+                && hit.get()
+                && case.dir.snapshot() == case.before
+            {
+                assert!(matches!(e, Error::Io(_)), "{m} {f}: {e}");
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 0);
+}
+
+#[test]
+fn a_recovery_that_undoes_all_without_its_journal_is_not_incomplete() {
+    let interrupted = || crashed(small, crashing, |c| hidden(c) == 3);
+    let total = run(Plan::default(), || interrupted().recover()).1;
+    let mut seen = 0;
+    for m in 1..=total {
+        for f in m..=total + 10 {
+            let case = interrupted();
+            let (mut plan, hit) = deleting(&case, m);
+            plan.fail_at = Some(f);
+            let result = run(plan, || case.recover()).0.unwrap();
+            if hit.get() && case.dir.snapshot() == case.before {
+                assert!(
+                    !matches!(result, Err(Error::Incomplete { .. })),
+                    "{m} {f}: {result:?}"
+                );
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 0);
 }
