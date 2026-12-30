@@ -1,0 +1,911 @@
+//! The list of files, the position in it, and the decoding ahead of it.
+//!
+//! The application calls [`open`] on its startup thread, [`Browser::new`] with
+//! the result, and [`Browser::drawn`] after every frame it commits. It polls
+//! [`Browser::fd`] and calls [`Browser::process`] when that is readable.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+
+use crate::cache::{Cache, Value, levels_bytes};
+use crate::decode::{self, DecodeError, Image};
+use crate::{files, render};
+
+/// Images decoded ahead in the direction of travel, and behind it.
+const AHEAD: usize = 4;
+const BEHIND: usize = 1;
+/// Threads that are kept free of background work, so that the image being
+/// waited for does not queue even while a decode nobody wants any more runs.
+const URGENT_THREADS: usize = 2;
+
+type ReadFn = dyn Fn(&Path) -> Result<Vec<u8>, DecodeError> + Send + Sync;
+type DimensionsFn = dyn Fn(&[u8]) -> Option<(u32, u32)> + Send + Sync;
+type DecodeFn = dyn Fn(&[u8]) -> Result<Image, DecodeError> + Send + Sync;
+
+/// How files are loaded, in steps, so that the size is known and room made
+/// before there are any pixels.
+struct Loader {
+    read: Box<ReadFn>,
+    dimensions: Box<DimensionsFn>,
+    decode: Box<DecodeFn>,
+}
+
+/// Bytes an image of this size will take in the cache, levels included.
+fn needed((width, height): (u32, u32)) -> usize {
+    let pixels = (width as usize).saturating_mul(height as usize);
+    let bytes = pixels.saturating_mul(size_of::<u32>());
+    bytes.saturating_add(levels_bytes(pixels))
+}
+
+/// The files and the first of them that decodes.
+pub struct Opened {
+    paths: Vec<PathBuf>,
+    bad: Vec<bool>,
+    index: usize,
+    image: Arc<Image>,
+}
+
+/// Collects the files and decodes the first good one, reporting problems to
+/// stderr. `None` if nothing can be decoded; that has been reported too.
+///
+/// With `adjacent`, a single file argument stands for its whole folder,
+/// starting at that file.
+pub fn open(args: &[OsString], adjacent: bool) -> Option<Opened> {
+    let (paths, errors, start) = match args {
+        [file] if adjacent && Path::new(file).is_file() => files::collect_adjacent(Path::new(file)),
+        _ => {
+            let (paths, errors) = files::collect(args);
+            (paths, errors, 0)
+        }
+    };
+    for e in errors {
+        errln!("rivvc: {e}");
+    }
+    open_paths(paths, start, decode::decode_file)
+}
+
+fn open_paths(
+    paths: Vec<PathBuf>,
+    start: usize,
+    decode: impl Fn(&Path) -> Result<Image, DecodeError>,
+) -> Option<Opened> {
+    let mut bad = vec![false; paths.len()];
+    for index in (start..paths.len()).chain(0..start.min(paths.len())) {
+        let path = &paths[index];
+        match decode(path) {
+            Ok(image) => {
+                return Some(Opened {
+                    paths,
+                    bad,
+                    index,
+                    image: Arc::new(image),
+                });
+            }
+            Err(e) => report(path, &e),
+        }
+        bad[index] = true;
+    }
+    errln!("rivvc: no image could be decoded");
+    None
+}
+
+fn report(path: &Path, e: &DecodeError) {
+    errln!("rivvc: {}: {e}", path.display());
+}
+
+/// A move through the list. Nothing wraps around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nav {
+    Next,
+    Previous,
+    First,
+    Last,
+    /// The file at this position, from zero.
+    At(usize),
+    /// This many files forward, or backward if negative.
+    Skip(isize),
+}
+
+/// Where a navigation wants to go, kept so that another file can be chosen if
+/// the wanted one turns out to be broken.
+#[derive(Clone, Copy)]
+struct Query {
+    start: usize,
+    forward: bool,
+    /// The files that may be chosen.
+    lo: usize,
+    hi: usize,
+}
+
+impl Query {
+    /// The first good file from `start` on, else the nearest one before it.
+    fn resolve(self, bad: &[bool]) -> Option<usize> {
+        let good = |&i: &usize| !bad[i];
+        let Query { start, lo, hi, .. } = self;
+        if self.forward {
+            let ahead = (start..=hi).find(good);
+            ahead.or_else(|| (lo..start).rev().find(good))
+        } else {
+            let ahead = (lo..=start).rev().find(good);
+            ahead.or_else(|| (start + 1..=hi).find(good))
+        }
+    }
+}
+
+enum Job {
+    /// Reads the file and learns the size of the image.
+    Read { index: usize, path: PathBuf },
+    /// Decodes a file that has been read and has room set aside for it.
+    Decode { index: usize, data: Vec<u8> },
+    /// Makes the levels, unless the image has been evicted meanwhile.
+    Shrink { index: usize, image: Weak<Image> },
+}
+
+impl Job {
+    fn index(&self) -> usize {
+        match *self {
+            Self::Read { index, .. } | Self::Decode { index, .. } | Self::Shrink { index, .. } => {
+                index
+            }
+        }
+    }
+}
+
+/// A file that has been read and waits to be admitted.
+struct Loaded {
+    index: usize,
+    data: Vec<u8>,
+    dimensions: Option<(u32, u32)>,
+}
+
+enum Done {
+    Read(Loaded),
+    Decoded {
+        index: usize,
+        result: Result<Arc<Image>, DecodeError>,
+    },
+    Levels {
+        index: usize,
+        /// The image they were made from.
+        image: Weak<Image>,
+        /// `None` if the image was gone.
+        levels: Option<Vec<Image>>,
+    },
+}
+
+#[derive(Default)]
+struct State {
+    /// The decode somebody is waiting for.
+    urgent: Option<Job>,
+    /// Admitted decodes, which go before `queue`.
+    ready: VecDeque<Job>,
+    queue: VecDeque<Job>,
+    done: Vec<Done>,
+    threads: usize,
+    busy: usize,
+    /// Threads working on jobs from `queue`.
+    background: usize,
+    quit: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    work: Condvar,
+    wake: UnixStream,
+    loader: Loader,
+    /// Most jobs from `ready` and `queue` to run at once.
+    limit: usize,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn send(&self, done: Done) {
+        self.lock().done.push(done);
+        // If the socket is full it is readable already.
+        let _ = (&self.wake).write(&[0]);
+    }
+
+    fn worker(&self) {
+        let mut state = self.lock();
+        while !state.quit {
+            let mut background = false;
+            let mut job = state.urgent.take();
+            if job.is_none() && state.background < self.limit {
+                job = state.ready.pop_front();
+                job = job.or_else(|| state.queue.pop_front());
+                background = job.is_some();
+            }
+            let Some(job) = job else {
+                state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            state.busy += 1;
+            state.background += usize::from(background);
+            drop(state);
+            self.run(job);
+            state = self.lock();
+            state.busy -= 1;
+            state.background -= usize::from(background);
+        }
+    }
+
+    /// Always answers, even if the decoder panics (which in release builds
+    /// ends the process anyway).
+    fn run(&self, job: Job) {
+        fn guarded<T>(f: impl FnOnce() -> Result<T, DecodeError>) -> Result<T, DecodeError> {
+            catch_unwind(AssertUnwindSafe(f))
+                .unwrap_or_else(|_| Err(io::Error::other("the decoder panicked").into()))
+        }
+        match job {
+            Job::Read { index, path } => {
+                let read = guarded(|| {
+                    let data = (self.loader.read)(&path)?;
+                    let dimensions = (self.loader.dimensions)(&data);
+                    Ok((data, dimensions))
+                });
+                self.send(match read {
+                    Ok((data, dimensions)) => Done::Read(Loaded {
+                        index,
+                        data,
+                        dimensions,
+                    }),
+                    Err(e) => Done::Decoded {
+                        index,
+                        result: Err(e),
+                    },
+                });
+            }
+            Job::Decode { index, data } => {
+                let result = guarded(|| (self.loader.decode)(&data)).map(Arc::new);
+                drop(data);
+                self.send(Done::Decoded { index, result });
+            }
+            Job::Shrink { index, image } => {
+                let levels = image.upgrade().map(|image| {
+                    let levels = catch_unwind(AssertUnwindSafe(|| render::shrink_levels(&image)));
+                    levels.unwrap_or_default()
+                });
+                self.send(Done::Levels {
+                    index,
+                    image,
+                    levels,
+                });
+            }
+        }
+    }
+}
+
+pub struct Browser {
+    paths: Vec<PathBuf>,
+    bad: Vec<bool>,
+    /// Dropped from the list; these are `bad` too. Positions stay as they are
+    /// underneath.
+    removed: Vec<bool>,
+    current: usize,
+    /// The file being decoded for a navigation, and how it was chosen.
+    pending: Option<(usize, Query)>,
+    /// Direction of travel.
+    forward: bool,
+    /// The current image has been on screen.
+    drawn: bool,
+    /// The current image and those worth preloading, most valuable first.
+    plan: Vec<usize>,
+    cache: Cache,
+    /// Bytes each image needs, as far as its size has been seen, with those of
+    /// the file if that has been read.
+    sizes: HashMap<usize, usize>,
+    /// Files being read or decoded, and images whose levels are being made,
+    /// including those queued.
+    decoding: HashSet<usize>,
+    shrinking: HashSet<usize>,
+    /// Those of `decoding` whose size is not known yet.
+    reading: HashSet<usize>,
+    /// Those read but not admitted yet.
+    read: Vec<Loaded>,
+    shared: Arc<Shared>,
+    wake: UnixStream,
+}
+
+impl Browser {
+    /// Cheap: no threads are started and nothing is decoded. `memory_limit` is
+    /// in bytes.
+    pub fn new(opened: Opened, memory_limit: usize) -> io::Result<Self> {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let limit = (cores / 4).clamp(1, 4);
+        let loader = Loader {
+            read: Box::new(decode::read_file),
+            dimensions: Box::new(decode::dimensions),
+            decode: Box::new(decode::decode_bytes),
+        };
+        Self::build(opened, loader, memory_limit, limit)
+    }
+
+    fn build(opened: Opened, loader: Loader, budget: usize, limit: usize) -> io::Result<Self> {
+        let (wake, send) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        send.set_nonblocking(true)?;
+        let Opened {
+            paths,
+            bad,
+            index,
+            image,
+        } = opened;
+        let mut cache = Cache::new(budget);
+        let sizes = HashMap::from([(index, needed((image.width, image.height)))]);
+        let value = Value {
+            pinned: index,
+            wanted: None,
+            plan: &[],
+        };
+        cache.insert(index, image, value);
+        Ok(Self {
+            removed: vec![false; paths.len()],
+            paths,
+            bad,
+            current: index,
+            pending: None,
+            forward: true,
+            drawn: false,
+            plan: Vec::new(),
+            cache,
+            sizes,
+            decoding: HashSet::new(),
+            shrinking: HashSet::new(),
+            reading: HashSet::new(),
+            read: Vec::new(),
+            shared: Arc::new(Shared {
+                state: Mutex::default(),
+                work: Condvar::new(),
+                wake: send,
+                loader,
+                limit,
+            }),
+            wake,
+        })
+    }
+
+    /// Readable when `process` has something to do.
+    pub fn fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+
+    /// The image to show.
+    pub fn image(&self) -> &Arc<Image> {
+        let entry = self.cache.get(self.current);
+        &entry.expect("the current image is pinned").image
+    }
+
+    /// Pre-shrunk copies of `image`, once they have been made.
+    pub fn levels(&self) -> Option<&Arc<Vec<Image>>> {
+        self.cache.get(self.current)?.levels.as_ref()
+    }
+
+    /// The levels of the image to show are being made, or may be once the
+    /// navigation that put them off is over.
+    pub fn levels_coming(&self) -> bool {
+        let large = levels_bytes(self.image().pixels.len()) > 0;
+        let coming = self.pending.is_some() || self.shrinking.contains(&self.current);
+        large && coming && self.levels().is_none()
+    }
+
+    /// Path of the image to show.
+    pub fn path(&self) -> &Path {
+        &self.paths[self.current]
+    }
+
+    /// File name of the image to show.
+    pub fn name(&self) -> &OsStr {
+        let path = self.path();
+        path.file_name().unwrap_or(path.as_os_str())
+    }
+
+    /// Index of the image to show, from zero.
+    pub fn position(&self) -> usize {
+        self.current - self.removed[..self.current].iter().filter(|&&r| r).count()
+    }
+
+    /// Number of files, including broken ones.
+    pub fn count(&self) -> usize {
+        self.removed.iter().filter(|&&r| !r).count()
+    }
+
+    /// Every file there has been, for `remove`.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// Drops the files at these indices of `paths` from the list. If the one
+    /// shown is among them, moves to the next one, or else the previous one;
+    /// with none left it stays. Returns true if the image to show changed at
+    /// once.
+    pub fn remove(&mut self, gone: &[usize]) -> bool {
+        for &index in gone {
+            if let (Some(removed), Some(bad)) =
+                (self.removed.get_mut(index), self.bad.get_mut(index))
+            {
+                (*removed, *bad) = (true, true);
+            }
+        }
+        match self.pending {
+            Some((target, query)) if self.removed[target] => return self.request(query),
+            Some(_) => return false,
+            None => {}
+        }
+        if !self.removed[self.current] {
+            self.schedule();
+            return false;
+        }
+        let query = self.query(Nav::Next).or_else(|| self.query(Nav::Previous));
+        query.is_some_and(|query| {
+            self.forward = query.forward;
+            self.request(query)
+        })
+    }
+
+    /// A navigation is waiting for a decode.
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Moves from the file being waited for, if any, else from the one shown.
+    /// Returns true if the image to show changed at once; otherwise it may do
+    /// so in a later `process`.
+    pub fn navigate(&mut self, nav: Nav) -> bool {
+        let Some(query) = self.query(nav) else {
+            return false;
+        };
+        self.forward = query.forward;
+        self.request(query)
+    }
+
+    /// `None` if there is nothing further in that direction.
+    fn query(&self, nav: Nav) -> Option<Query> {
+        let base = self.pending.map_or(self.current, |(target, _)| target);
+        let end = self.paths.len() - 1;
+        let delta = match nav {
+            Nav::Next => 1,
+            Nav::Previous => -1,
+            Nav::Skip(delta) => delta,
+            Nav::At(position) => {
+                let mut kept = (0..=end).filter(|&i| !self.removed[i]);
+                let start = kept.nth(position).unwrap_or(end);
+                return Some(Query {
+                    start,
+                    forward: start >= base,
+                    lo: 0,
+                    hi: end,
+                });
+            }
+            Nav::First | Nav::Last => {
+                let forward = nav == Nav::First;
+                return Some(Query {
+                    start: if forward { 0 } else { end },
+                    forward,
+                    lo: 0,
+                    hi: end,
+                });
+            }
+        };
+        let forward = delta > 0;
+        let mut beyond = if forward { base + 1..end + 1 } else { 0..base };
+        if delta == 0 || !beyond.any(|i| !self.bad[i]) {
+            return None;
+        }
+        // Falling back may not go past the image shown, nor the wrong way.
+        let near = |a: usize, b: usize| if forward { a.min(b) } else { a.max(b) };
+        let limit = near(base, self.current);
+        Some(Query {
+            start: self.offset(base, delta),
+            forward,
+            lo: if forward { limit + 1 } else { 0 },
+            hi: if forward { end } else { limit - 1 },
+        })
+    }
+
+    /// `delta` listed files from `base`, or as far as there are any.
+    fn offset(&self, base: usize, delta: isize) -> usize {
+        let kept = |&i: &usize| !self.removed[i];
+        let count = delta.unsigned_abs();
+        let found = if delta > 0 {
+            let ahead = (base + 1..self.paths.len()).filter(kept);
+            ahead.take(count).last()
+        } else {
+            (0..base).rev().filter(kept).take(count).last()
+        };
+        found.unwrap_or(base)
+    }
+
+    fn request(&mut self, mut query: Query) -> bool {
+        // A removed file cannot be stayed on: any other will do.
+        if self.removed[self.current] {
+            (query.lo, query.hi) = (0, self.paths.len() - 1);
+        }
+        let target = query.resolve(&self.bad).filter(|&t| t != self.current);
+        let Some(target) = target else {
+            // Stay. Preloading stopped when the navigation started.
+            if self.pending.take().is_some() {
+                self.drop_queued(|_| false);
+                self.schedule();
+            }
+            return false;
+        };
+        if self.cache.get(target).is_some() {
+            self.show(target);
+            return true;
+        }
+        self.pending = Some((target, query));
+        // Already read and admitted: it only has to move to the front.
+        let admitted = {
+            let mut state = self.shared.lock();
+            let at = state.ready.iter().position(|job| job.index() == target);
+            at.and_then(|at| state.ready.remove(at))
+        };
+        self.drop_queued(|index| index == target);
+        let job = admitted.or_else(|| {
+            self.decoding.insert(target).then(|| {
+                self.reading.insert(target);
+                Job::Read {
+                    index: target,
+                    path: self.paths[target].clone(),
+                }
+            })
+        });
+        if let Some(job) = job {
+            self.shared.lock().urgent = Some(job);
+            self.start_threads();
+        }
+        // It may have been read already.
+        self.admit_read();
+        false
+    }
+
+    /// Switches to a cached image.
+    fn show(&mut self, index: usize) {
+        // A file that was waited for and is still held back is not wanted now.
+        if let Some((target, _)) = self.pending
+            && let Some(at) = self.read.iter().position(|r| r.index == target)
+        {
+            self.read.remove(at);
+            self.decoding.remove(&target);
+        }
+        self.current = index;
+        self.pending = None;
+        self.drawn = false;
+        // What is admitted stays until the next plan is made.
+        self.drop_queued(|_| true);
+        self.cache.touch(index);
+        self.cache.trim(Value {
+            pinned: index,
+            wanted: None,
+            plan: &self.plan,
+        });
+    }
+
+    /// Takes finished work. Returns true if the image to show changed. Never
+    /// blocks.
+    pub fn process(&mut self) -> bool {
+        let mut buf = [0; 64];
+        while matches!((&self.wake).read(&mut buf), Ok(n) if n > 0) {}
+        let done = std::mem::take(&mut self.shared.lock().done);
+        let any = !done.is_empty();
+        let mut changed = false;
+        for done in done {
+            match done {
+                Done::Read(read) => {
+                    self.reading.remove(&read.index);
+                    self.read.push(read);
+                }
+                Done::Decoded { index, result } => changed |= self.decoded(index, result),
+                Done::Levels {
+                    index,
+                    image,
+                    levels,
+                } => self.shrunk(index, &image, levels),
+            }
+        }
+        self.admit_read();
+        // Room may have appeared for what was left out, and there may be
+        // levels to make.
+        if any {
+            self.schedule();
+        }
+        changed
+    }
+
+    /// Admits what has been read, most valuable first. A preload waits while a
+    /// more valuable one is still being read, so that it cannot take its room.
+    fn admit_read(&mut self) {
+        let plan = &self.plan;
+        let rank = |index| plan.iter().position(|&i| i == index);
+        let unread = plan.iter().position(|i| self.reading.contains(i));
+        let unread = unread.unwrap_or(usize::MAX);
+        let pending = self.pending.is_some();
+        let (mut now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.read)
+            .into_iter()
+            .partition(|r| pending || rank(r.index).is_none_or(|at| at < unread));
+        now.sort_by_key(|r| rank(r.index));
+        self.read = later;
+        for read in now {
+            self.admit(read);
+        }
+    }
+
+    /// Lets a file that has been read be decoded, if it is waited for, or is
+    /// still worth preloading and there is room. The one waited for is held
+    /// back while it would go over the budget on top of other work.
+    fn admit(&mut self, read: Loaded) {
+        let Loaded {
+            index,
+            data,
+            dimensions,
+        } = read;
+        // Without a size the decoder fails before allocating any pixels, or
+        // the format is not probed and only the file counts until it has been
+        // decoded. The file stays in memory until then.
+        let bytes = dimensions.map_or(0, needed).saturating_add(data.len());
+        self.sizes.insert(index, bytes);
+        let waited = self.pending.is_some_and(|(target, _)| target == index);
+        let wanted = waited || (self.pending.is_none() && self.plan.contains(&index));
+        let value = Value {
+            pinned: self.current,
+            wanted: self.pending.map(|(target, _)| target),
+            plan: &self.plan,
+        };
+        if !wanted || !self.cache.reserve(index, bytes, value) {
+            if waited {
+                self.read.push(Loaded {
+                    index,
+                    data,
+                    dimensions,
+                });
+            } else {
+                self.decoding.remove(&index);
+            }
+            return;
+        }
+        let job = Job::Decode { index, data };
+        let mut state = self.shared.lock();
+        if waited {
+            state.urgent = Some(job);
+        } else {
+            state.ready.push_back(job);
+        }
+        drop(state);
+        self.start_threads();
+    }
+
+    /// Whether a decode of `index` has room set aside.
+    fn admitted(&self, index: usize) -> bool {
+        self.decoding.contains(&index)
+            && !self.reading.contains(&index)
+            && !self.read.iter().any(|r| r.index == index)
+    }
+
+    fn shrunk(&mut self, index: usize, image: &Weak<Image>, levels: Option<Vec<Image>>) {
+        self.shrinking.remove(&index);
+        // The image may have been evicted and be on its way in again, in which
+        // case the reservation may be that decode's.
+        if !self.admitted(index) {
+            let value = Value {
+                pinned: self.current,
+                wanted: self.pending.map(|(target, _)| target),
+                plan: &self.plan,
+            };
+            // Or it may be back already, as another image.
+            let entry = self.cache.get(index);
+            let same = entry.is_some_and(|e| Arc::as_ptr(&e.image) == image.as_ptr());
+            if let Some(levels) = levels
+                && same
+            {
+                self.cache.set_levels(index, levels, value);
+            }
+            self.cache.release(index);
+        }
+    }
+
+    fn decoded(&mut self, index: usize, result: Result<Arc<Image>, DecodeError>) -> bool {
+        self.decoding.remove(&index);
+        self.reading.remove(&index);
+        self.cache.release(index);
+        let waited = self.pending.filter(|&(target, _)| target == index);
+        match result {
+            Ok(image) => {
+                let bytes = needed((image.width, image.height));
+                // More than was known if the size was not probed.
+                let size = self.sizes.entry(index).or_insert(bytes);
+                *size = (*size).max(bytes);
+                let value = Value {
+                    pinned: self.current,
+                    wanted: self.pending.map(|(target, _)| target),
+                    plan: &self.plan,
+                };
+                // Dropped here if there is no room for it any more.
+                self.cache.insert(index, image, value);
+                if waited.is_some() {
+                    self.show(index);
+                }
+                waited.is_some()
+            }
+            Err(e) => {
+                report(&self.paths[index], &e);
+                self.bad[index] = true;
+                waited.is_some_and(|(_, query)| self.request(query))
+            }
+        }
+    }
+
+    /// Tells that a frame showing `image` has been committed, which lets the
+    /// background work start. May be called for every frame.
+    pub fn drawn(&mut self) {
+        self.drawn = true;
+        // Does nothing while another image is waited for.
+        self.schedule();
+    }
+
+    /// Forgets the work no thread has taken yet, except what has been read or
+    /// admitted and `keep` picks.
+    fn drop_queued(&mut self, keep: impl Fn(usize) -> bool) {
+        let mut state = self.shared.lock();
+        let mut dropped: Vec<Job> = state.urgent.take().into_iter().collect();
+        dropped.extend(state.queue.drain(..));
+        for job in std::mem::take(&mut state.ready) {
+            if keep(job.index()) {
+                state.ready.push_back(job);
+            } else {
+                dropped.push(job);
+            }
+        }
+        drop(state);
+        self.read.retain(|r| {
+            let keep = keep(r.index);
+            if !keep {
+                self.decoding.remove(&r.index);
+            }
+            keep
+        });
+        for job in dropped {
+            let index = job.index();
+            match job {
+                Job::Read { .. } => {
+                    self.decoding.remove(&index);
+                    self.reading.remove(&index);
+                }
+                Job::Decode { .. } => {
+                    self.decoding.remove(&index);
+                    self.cache.release(index);
+                }
+                Job::Shrink { .. } => {
+                    self.shrinking.remove(&index);
+                    if !self.admitted(index) {
+                        self.cache.release(index);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Replaces the background work by what is useful around the image shown,
+    /// as far as it fits in the budget.
+    fn schedule(&mut self) {
+        if !self.drawn || self.pending.is_some() {
+            return;
+        }
+        let plan = self.make_plan();
+        self.drop_queued(|index| plan.contains(&index));
+        self.plan = plan;
+        let mut queue = VecDeque::new();
+        // Bytes the files queued here will ask for, where known.
+        let mut wanted_bytes = 0usize;
+        for &index in &self.plan {
+            if self.decoding.contains(&index) || self.shrinking.contains(&index) {
+                continue;
+            }
+            let value = Value {
+                pinned: self.current,
+                wanted: None,
+                plan: &self.plan,
+            };
+            if let Some(entry) = self.cache.get(index) {
+                if entry.levels.is_some() {
+                    continue;
+                }
+                let image = Arc::downgrade(&entry.image);
+                let bytes = levels_bytes(entry.image.pixels.len());
+                if self.cache.reserve(index, bytes, value) {
+                    self.shrinking.insert(index);
+                    queue.push_back(Job::Shrink { index, image });
+                }
+            } else {
+                // A file never seen is read to learn its size.
+                if let Some(&bytes) = self.sizes.get(&index) {
+                    let total = wanted_bytes.saturating_add(bytes);
+                    if !self.cache.fits(index, total, value) {
+                        continue;
+                    }
+                    wanted_bytes = total;
+                }
+                self.decoding.insert(index);
+                self.reading.insert(index);
+                let path = self.paths[index].clone();
+                queue.push_back(Job::Read { index, path });
+            }
+        }
+        self.shared.lock().queue = queue;
+        self.start_threads();
+        // Nothing may be left to wait for.
+        self.admit_read();
+    }
+
+    fn make_plan(&self) -> Vec<usize> {
+        let good = |&i: &usize| !self.bad[i];
+        let after = (self.current + 1..self.paths.len()).filter(good);
+        let before = (0..self.current).rev().filter(good);
+        let (mut ahead, mut behind): (Vec<_>, Vec<_>) = if self.forward {
+            (after.take(AHEAD).collect(), before.take(BEHIND).collect())
+        } else {
+            (before.take(AHEAD).collect(), after.take(BEHIND).collect())
+        };
+        // The next one, then the way back, then further ahead.
+        let rest = ahead.split_off(ahead.len().min(1));
+        let mut plan = vec![self.current];
+        plan.append(&mut ahead);
+        plan.append(&mut behind);
+        plan.extend(rest);
+        plan
+    }
+
+    /// Wakes idle threads and starts more if there is work for them.
+    fn start_threads(&mut self) {
+        let mut state = self.shared.lock();
+        let limit = self.shared.limit;
+        let free = limit.saturating_sub(state.background);
+        let queued = state.ready.len() + state.queue.len();
+        let jobs = usize::from(state.urgent.is_some()) + queued.min(free);
+        while jobs > state.threads - state.busy && state.threads < limit + URGENT_THREADS {
+            let shared = self.shared.clone();
+            let spawned = std::thread::Builder::new()
+                .name("rivvc-loader".into())
+                .spawn(move || shared.worker());
+            if let Err(e) = spawned {
+                errln!("rivvc: cannot start a thread: {e}");
+                break;
+            }
+            state.threads += 1;
+        }
+        // Without any thread, the one being waited for is decoded here.
+        let inline = match state.threads {
+            0 => state.urgent.take(),
+            _ => None,
+        };
+        drop(state);
+        self.shared.work.notify_all();
+        if let Some(job) = inline {
+            self.shared.run(job);
+        }
+    }
+}
+
+impl Drop for Browser {
+    /// Threads finish what they are doing and exit; nobody waits for them.
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.quit = true;
+        state.urgent = None;
+        state.ready.clear();
+        state.queue.clear();
+        drop(state);
+        self.shared.work.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests;

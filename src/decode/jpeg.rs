@@ -67,7 +67,8 @@ impl Handle {
     }
 }
 
-pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+/// A decompressor that has read the header of `data`, and the size there.
+fn header(data: &[u8]) -> Result<(Handle, u32, u32), DecodeError> {
     // SAFETY: no preconditions.
     let handle = unsafe { tj3Init(INIT_DECOMPRESS) };
     if handle.is_null() {
@@ -75,7 +76,7 @@ pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
     }
     let handle = Handle(handle);
     // SAFETY: valid handle, and the input pointer and length come from a slice.
-    let (status, width, height, precision, colorspace) = unsafe {
+    let (status, width, height) = unsafe {
         tj3Set(handle.0, PARAM_SCANLIMIT, 500);
         tj3Set(handle.0, PARAM_MAXPIXELS, MAX_PIXELS as c_int);
         let status = tj3DecompressHeader(handle.0, data.as_ptr(), data.len());
@@ -83,15 +84,29 @@ pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
             status,
             tj3Get(handle.0, PARAM_JPEGWIDTH),
             tj3Get(handle.0, PARAM_JPEGHEIGHT),
-            tj3Get(handle.0, PARAM_PRECISION),
-            tj3Get(handle.0, PARAM_COLORSPACE),
         )
     };
     handle.check(status)?;
     if width <= 0 || height <= 0 {
         return Err(DecodeError::Corrupt(Format::Jpeg, "no image".into()));
     }
-    let (width, height) = (width as u32, height as u32);
+    Ok((handle, width as u32, height as u32))
+}
+
+pub(super) fn dimensions(data: &[u8]) -> Result<(u32, u32), DecodeError> {
+    let (_, width, height) = header(data)?;
+    Ok((width, height))
+}
+
+pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+    let (handle, width, height) = header(data)?;
+    // SAFETY: valid handle.
+    let (precision, colorspace) = unsafe {
+        (
+            tj3Get(handle.0, PARAM_PRECISION),
+            tj3Get(handle.0, PARAM_COLORSPACE),
+        )
+    };
     let len = pixel_count(Format::Jpeg, width, height)?;
     if precision > 8 {
         return Err(DecodeError::Unsupported(Format::Jpeg, "more than 8 bits"));

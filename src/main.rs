@@ -1,6 +1,7 @@
 //! rivvc, a Wayland image viewer.
 
 mod app;
+mod input;
 mod trace;
 mod wl;
 mod xkb;
@@ -10,9 +11,10 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::thread;
 
-use rivvc::{decode, files};
+use rivvc::browse;
+use rivvc::config::Config;
 
-use crate::app::{Error, Picture};
+use crate::app::Error;
 use crate::trace::trace;
 
 fn main() -> ExitCode {
@@ -20,20 +22,27 @@ fn main() -> ExitCode {
     trace!("main");
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: rivvc <file|directory>...");
+        rivvc::errln!("usage: rivvc <file|directory>...");
         return ExitCode::from(2);
     }
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::NoImage) => ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("rivvc: {e}");
+            rivvc::errln!("rivvc: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn run(args: Vec<OsString>) -> Result<(), Error> {
+    // A small file at most, so read before anything depends on it.
+    let (config, warnings) = Config::load();
+    for warning in warnings {
+        rivvc::errln!("rivvc: {warning}");
+    }
+    trace!("config loaded");
+    let adjacent = config.viewer.adjacent;
     // The image is decoded while we talk to the compositor. The thread's end of
     // the pair closes when it is done, which wakes the event loop.
     let (decoded, done) =
@@ -42,9 +51,9 @@ fn run(args: Vec<OsString>) -> Result<(), Error> {
         .name("rivvc-decode".into())
         .spawn(move || {
             let _done = done;
-            let picture = first_image(&args);
+            let opened = browse::open(&args, adjacent);
             trace!("decode done");
-            picture
+            opened
         })
         .map_err(|e| Error::Io("cannot start a thread", e))?;
     let conn = match wl::conn::connect() {
@@ -52,29 +61,5 @@ fn run(args: Vec<OsString>) -> Result<(), Error> {
         Err(e) => return Err(Error::Io("cannot connect to Wayland", e)),
     };
     trace!("wayland connected");
-    app::run(conn, decoder, decoded)
-}
-
-/// The first of the files that decodes; the others are reported.
-fn first_image(args: &[OsString]) -> Option<Picture> {
-    let (paths, errors) = files::collect(args);
-    for e in errors {
-        eprintln!("rivvc: {e}");
-    }
-    for path in &paths {
-        match decode::decode_file(path) {
-            Ok(image) => {
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                // Keeps the title within a protocol message and free of NULs.
-                let name: String = name.to_string_lossy().chars().take(200).collect();
-                return Some(Picture {
-                    title: format!("{name} - rivvc"),
-                    image,
-                });
-            }
-            Err(e) => eprintln!("rivvc: {}: {e}", path.display()),
-        }
-    }
-    eprintln!("rivvc: no image could be decoded");
-    None
+    app::run(conn, config, decoder, decoded)
 }

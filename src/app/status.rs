@@ -1,0 +1,203 @@
+//! What the status bar shows, its font, and short messages.
+
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rivvc::bar::{self, BarData, BarStyle, Module, Position};
+use rivvc::decode::{self, Format};
+use rivvc::text::TextRenderer;
+
+use super::{App, Async};
+use crate::trace::trace;
+
+/// How long a message stays.
+const MESSAGE_TIME: Duration = Duration::from_secs(5);
+
+/// The parts of the bar that can change while the image stays.
+#[derive(Clone, PartialEq)]
+pub(super) struct BarState {
+    index: usize,
+    count: usize,
+    /// Buffer pixels per image pixel, as bits.
+    scale: u64,
+    loading: bool,
+    keys: String,
+    message: Option<String>,
+}
+
+/// Facts about the file of the image shown.
+#[derive(Clone, Copy, Default)]
+pub(super) struct FileInfo {
+    /// `App::image_serial` they belong to.
+    image: u64,
+    size: Option<u64>,
+    mtime: Option<i64>,
+    format: Option<Format>,
+}
+
+fn file_info(image: u64, path: &Path, sniff: bool) -> FileInfo {
+    let metadata = path.metadata().ok().filter(|m| m.is_file());
+    let format = metadata.as_ref().filter(|_| sniff).and_then(|_| {
+        let mut head = [0; 16];
+        let n = File::open(path).ok()?.read(&mut head).ok()?;
+        decode::sniff(&head[..n])
+    });
+    FileInfo {
+        image,
+        size: metadata.as_ref().map(|m| m.len()),
+        mtime: metadata.as_ref().map(|m| m.mtime()),
+        format,
+    }
+}
+
+impl App {
+    /// Finding a font can take long the first time, so it has its own thread.
+    pub(super) fn load_font(&mut self) {
+        if self.font_asked {
+            return;
+        }
+        self.font_asked = true;
+        let font = self.config.font.clone();
+        let Some(sender) = self.sender() else {
+            return;
+        };
+        let loader = thread::Builder::new()
+            .name("rivvc-font".into())
+            .spawn(move || {
+                let mut loaded = TextRenderer::new(&font.family, font.size);
+                if let Ok(text) = &mut loaded {
+                    text.prewarm();
+                }
+                trace!("font loaded");
+                sender.send(Async::Font(loaded.map(Box::new)));
+            });
+        match loader {
+            Ok(_) => self.font_pending = true,
+            Err(e) => rivvc::errln!("rivvc: cannot start a thread: {e}"),
+        }
+    }
+
+    pub(super) fn toggle_bar(&mut self) {
+        self.config.bar.visible = !self.config.bar.visible;
+        if self.config.bar.visible {
+            self.load_font();
+        }
+    }
+
+    /// Failures are told to the user.
+    pub(super) fn notify(&mut self, message: String) {
+        rivvc::errln!("rivvc: {message}");
+        self.show_message(message);
+    }
+
+    pub(super) fn show_message(&mut self, message: String) {
+        self.message = Some((message, Instant::now() + MESSAGE_TIME));
+    }
+
+    pub(super) fn expire_message(&mut self) {
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until)
+        {
+            self.message = None;
+        }
+    }
+
+    /// Height of the bar in a buffer `height` high with this output scale; zero
+    /// without a bar, or if it would leave no room for the image. An estimate
+    /// while the font is loading.
+    pub(super) fn bar_height(&mut self, height: u32, scale: f64) -> u32 {
+        let bar = match &mut self.text {
+            Some(text) => bar::height(text, &self.config.bar, scale),
+            None if self.font_pending => bar::estimated_height(self.config.font.size, scale),
+            None => 0,
+        };
+        if bar < height { bar } else { 0 }
+    }
+
+    pub(super) fn bar_state(&self) -> Option<BarState> {
+        let browser = self.browser.as_ref()?;
+        Some(BarState {
+            index: browser.position(),
+            count: browser.count(),
+            scale: self.view.zoom().to_bits(),
+            loading: browser.is_pending(),
+            keys: self.engine.pending().to_owned(),
+            message: self.message.as_ref().map(|(m, _)| m.clone()),
+        })
+    }
+
+    /// Draws the bar into its part of buffer `index`.
+    pub(super) fn draw_bar(&mut self, index: usize, state: &BarState, height: u32, scale: f64) {
+        let style = &self.config.bar;
+        let has = |module| {
+            [&style.left, &style.center, &style.right]
+                .iter()
+                .any(|side| side.contains(&module))
+        };
+        let (Some(browser), Some(text), Some(buffer)) =
+            (&self.browser, &mut self.text, self.buffers.get_mut(index))
+        else {
+            return;
+        };
+        let sniff = has(Module::Format);
+        if self.info.image != self.image_serial
+            && (sniff || has(Module::Filesize) || has(Module::Mtime))
+        {
+            self.info = file_info(self.image_serial, browser.path(), sniff);
+        }
+        let (w, h) = buffer.size;
+        let pixels = buffer.map.pixels_mut();
+        // A translucent bar blends with the window background.
+        let rows = height as usize * w as usize;
+        let from = match style.position {
+            Position::Top => 0,
+            Position::Bottom => (h as usize * w as usize).saturating_sub(rows),
+        };
+        if let Some(under) = pixels.get_mut(from..from + rows) {
+            under.fill(self.config.background | 0xff00_0000);
+        }
+
+        let format = self.info.format.map(|f| f.to_string());
+        let name = browser.name().to_string_lossy();
+        let path = browser.path().to_string_lossy();
+        let image = browser.image();
+        let mut data = BarData {
+            mode: "viewer",
+            name: &name,
+            path: &path,
+            index: state.index,
+            count: state.count,
+            dimensions: Some((image.width, image.height)),
+            scale: Some(f64::from_bits(state.scale)),
+            filesize: self.info.size,
+            format: format.as_deref(),
+            mtime: self.info.mtime,
+            marks: 0,
+            keys: &state.keys,
+            order_modified: false,
+            loading: state.loading,
+        };
+        // A message takes the whole bar, whatever modules are configured.
+        let plain;
+        let style = match &state.message {
+            Some(message) => {
+                data.name = message;
+                plain = BarStyle {
+                    left: vec![Module::Name],
+                    center: Vec::new(),
+                    right: Vec::new(),
+                    ..style.clone()
+                };
+                &plain
+            }
+            None => style,
+        };
+        bar::draw(text, pixels, w, h, w, scale, style, &data);
+    }
+}

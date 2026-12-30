@@ -148,6 +148,12 @@ fn features(data: &[u8]) -> Result<Features, DecodeError> {
     Ok(f)
 }
 
+/// The canvas size, for animations too.
+pub(super) fn dimensions(data: &[u8]) -> Result<(u32, u32), DecodeError> {
+    let f = features(data)?;
+    Ok((f.width as u32, f.height as u32))
+}
+
 /// Decodes a still bitstream of `width` x `height` into `dst`, whose rows are
 /// `stride` pixels apart.
 fn decode_into(

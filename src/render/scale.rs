@@ -2,7 +2,10 @@
 //! when enlarging. Each output row is first blended from source rows into a
 //! temporary row (8.6 fixed point), which is then resampled horizontally.
 //!
-//! The AVX2 kernels produce exactly the same bytes as the scalar ones.
+//! The AVX2 and AVX-512 kernels produce exactly the same bytes as the scalar
+//! ones.
+
+use std::ops::Range;
 
 /// Weights are 2.14 fixed point and sum to `ONE`.
 const ONE: i32 = 1 << 14;
@@ -13,12 +16,20 @@ pub(super) enum Simd {
     /// Only constructed after detecting the feature.
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    /// Only constructed after detecting AVX-512F and BW, and AVX2.
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
 }
 
 impl Simd {
     pub(super) fn detect() -> Self {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+            {
+                return Self::Avx512;
+            }
             return Self::Avx2;
         }
         Self::Scalar
@@ -33,22 +44,23 @@ struct Axis {
 }
 
 impl Axis {
+    /// Outputs `from_dst..from_dst + len` of `src` pixels resampled to `dst`.
     /// `taps` is even, and `start + taps` exceeds `src` by at most one (with a
     /// zero weight there).
-    fn new(src: usize, dst: usize) -> Self {
-        let (s, d) = (src as u64, dst as u64);
-        let taps = if dst < src { src.div_ceil(dst) + 1 } else { 2 };
+    fn new(src: usize, dst: u64, from_dst: u64, len: usize) -> Self {
+        let (s, d) = (src as u64, dst);
+        let taps = if d < s { s.div_ceil(d) as usize + 1 } else { 2 };
         let taps = taps.min(src).next_multiple_of(2);
-        let mut start = vec![0u32; dst];
-        let mut weights = vec![0i16; dst * taps];
+        let mut start = vec![0u32; len];
+        let mut weights = vec![0i16; len * taps];
         for (i, (first, w)) in start
             .iter_mut()
             .zip(weights.chunks_exact_mut(taps))
             .enumerate()
         {
-            let i = i as u64;
+            let i = from_dst + i as u64;
             // The unshifted first source position and how many follow.
-            let (from, count) = if dst < src {
+            let (from, count) = if d < s {
                 // In units of 1/dst, output i covers [i*s, (i+1)*s) and source
                 // pixel j covers [j*d, (j+1)*d).
                 let (lo, hi) = (i * s, (i + 1) * s);
@@ -63,7 +75,7 @@ impl Axis {
             let begin = from.min(s.saturating_sub(taps as u64));
             *first = begin as u32;
             let w = &mut w[(from - begin) as usize..][..count];
-            if dst < src {
+            if d < s {
                 let (lo, hi) = (i * s, (i + 1) * s);
                 let mut done = 0;
                 for (k, w) in w.iter_mut().enumerate() {
@@ -90,52 +102,94 @@ impl Axis {
     }
 }
 
+/// Resamples a window of the `dst` sized version of a `src` sized picture.
 pub(super) struct Scaler {
-    src_w: usize,
-    src_h: usize,
     x: Axis,
     y: Axis,
+    cols: Range<usize>,
+    src_h: usize,
     simd: Simd,
 }
 
 impl Scaler {
-    pub(super) fn new(src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, simd: Simd) -> Self {
+    /// `out_x` and `out_y` are the first wanted output and their count, which
+    /// must not be zero.
+    pub(super) fn new(
+        src: (usize, usize),
+        dst: (u64, u64),
+        out_x: (u64, usize),
+        out_y: (u64, usize),
+        simd: Simd,
+    ) -> Self {
+        let mut x = Axis::new(src.0, dst.0, out_x.0, out_x.1);
+        let first = x.start.first().map_or(0, |&s| s as usize);
+        let end = x.start.last().map_or(0, |&s| s as usize + x.taps);
+        for s in &mut x.start {
+            *s -= first as u32;
+        }
         Self {
-            src_w,
-            src_h,
-            x: Axis::new(src_w, dst_w),
-            y: Axis::new(src_h, dst_h),
+            x,
+            y: Axis::new(src.1, dst.1, out_y.0, out_y.1),
+            cols: first..end.min(src.0),
+            src_h: src.1,
             simd,
         }
     }
 
-    /// The temporary row, with one zero pixel of padding.
-    pub(super) fn scratch(&self) -> Vec<i16> {
-        vec![0; (self.src_w + 1) * 4]
+    /// The source columns that the output window reads.
+    pub(super) fn cols(&self) -> Range<usize> {
+        self.cols.clone()
     }
 
-    /// Computes output row `y`. `src` has `src_w * src_h` pixels, `out` the
-    /// output width, and `tmp` comes from `scratch`.
-    pub(super) fn row(&self, src: &[u32], y: usize, tmp: &mut [i16], out: &mut [u32]) {
-        assert!(src.len() >= self.src_w * self.src_h);
-        assert!(tmp.len() >= (self.src_w + 1) * 4);
+    /// The source rows that output row `y` of the window reads.
+    pub(super) fn rows(&self, y: usize) -> Range<usize> {
+        let first = self.y.start[y] as usize;
+        first..(first + self.y.taps).min(self.src_h)
+    }
+
+    /// The temporary row, with one zero pixel of padding.
+    pub(super) fn scratch(&self) -> Vec<i16> {
+        vec![0; (self.cols.len() + 1) * 4]
+    }
+
+    /// Computes row `y` of the output window into `out`. `row(i)` is the
+    /// columns `cols` of source row `i`, and `tmp` comes from `scratch`.
+    pub(super) fn row<'a>(
+        &self,
+        row: impl Fn(usize) -> &'a [u32],
+        y: usize,
+        tmp: &mut [i16],
+        out: &mut [u32],
+    ) {
+        let width = self.cols.len();
+        assert!(tmp.len() >= (width + 1) * 4);
         assert_eq!(out.len(), self.x.start.len());
         let taps = self.y.taps;
-        let weights = &self.y.weights[y * taps..][..taps];
+        let mut weights = &self.y.weights[y * taps..][..taps];
+        // Most rows do not use all taps: do not read rows that weigh nothing.
+        while weights.len() > 2 && weights.ends_with(&[0, 0]) {
+            weights = &weights[..weights.len() - 2];
+        }
         let first = self.y.start[y] as usize;
         // Only a padding tap, with weight zero, can point past the last row.
-        let row = |k: usize| &src[(first + k).min(self.src_h - 1) * self.src_w..][..self.src_w];
+        let row = |k: usize| &row((first + k).min(self.src_h - 1))[..width];
         match self.simd {
             Simd::Scalar => {
-                vertical(&row, weights, 0, self.src_w, tmp);
+                vertical(&row, weights, 0, width, tmp);
                 horizontal(&self.x, tmp, 0, out);
             }
-            // SAFETY: the variant implies the CPU feature, and the lengths
-            // were checked above.
+            // SAFETY: the variant implies the CPU feature; the rows are
+            // `width` long and `tmp` was checked above.
             #[cfg(target_arch = "x86_64")]
             Simd::Avx2 => unsafe {
-                avx2::vertical(&row, weights, self.src_w, tmp);
+                avx2::vertical(&row, weights, width, tmp);
                 avx2::horizontal(&self.x, tmp, out);
+            },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            Simd::Avx512 => unsafe {
+                avx512::vertical(&row, weights, width, tmp);
+                avx512::horizontal(&self.x, tmp, out);
             },
         }
     }
@@ -272,6 +326,122 @@ mod avx2 {
             out[x + 1] = _mm_cvtsi128_si32(_mm256_extracti128_si256(v, 1)) as u32;
         }
         super::horizontal(axis, tmp, pairs, out);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use std::arch::x86_64::*;
+
+    use super::Axis;
+
+    /// # Safety
+    /// As `avx2::vertical`, and needs AVX-512F and BW.
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub(super) unsafe fn vertical<'a>(
+        row: &impl Fn(usize) -> &'a [u32],
+        weights: &[i16],
+        width: usize,
+        tmp: &mut [i16],
+    ) {
+        let whole = width & !15;
+        let (pairs, _) = weights.as_chunks::<2>();
+        for x in (0..whole).step_by(16) {
+            // As in the AVX2 kernel, with twice the lanes.
+            let mut acc = [_mm512_set1_epi32(1 << 7); 4];
+            for (k, &[wa, wb]) in pairs.iter().enumerate() {
+                let w = _mm512_set1_epi32(i32::from(wa as u16) | i32::from(wb) << 16);
+                let (ra, rb) = (row(2 * k), row(2 * k + 1));
+                for (half, acc) in acc.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    // SAFETY: x + 16 <= width = row length.
+                    let (a, b) = unsafe {
+                        (
+                            _mm256_loadu_si256(ra.as_ptr().add(x + half * 8).cast()),
+                            _mm256_loadu_si256(rb.as_ptr().add(x + half * 8).cast()),
+                        )
+                    };
+                    let a = _mm512_cvtepu8_epi16(a);
+                    let b = _mm512_cvtepu8_epi16(b);
+                    let lo = _mm512_madd_epi16(_mm512_unpacklo_epi16(a, b), w);
+                    let hi = _mm512_madd_epi16(_mm512_unpackhi_epi16(a, b), w);
+                    acc[0] = _mm512_add_epi32(acc[0], lo);
+                    acc[1] = _mm512_add_epi32(acc[1], hi);
+                }
+            }
+            let [a, b, c, d] = acc.map(|v| _mm512_srai_epi32(v, 8));
+            // SAFETY: (x + 16) * 4 <= width * 4 <= tmp.len().
+            unsafe {
+                let p = tmp.as_mut_ptr().add(x * 4).cast::<__m512i>();
+                _mm512_storeu_si512(p, _mm512_packs_epi32(a, b));
+                _mm512_storeu_si512(p.add(1), _mm512_packs_epi32(c, d));
+            }
+        }
+        super::vertical(row, weights, whole, width, tmp);
+    }
+
+    /// # Safety
+    /// As `avx2::horizontal`, and needs AVX-512F and BW.
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub(super) unsafe fn horizontal(axis: &Axis, tmp: &[i16], out: &mut [u32]) {
+        // SAFETY: the caller's contract is the same.
+        unsafe {
+            match axis.taps {
+                2 => resample::<2>(axis, tmp, out),
+                4 => resample::<4>(axis, tmp, out),
+                _ => resample::<0>(axis, tmp, out),
+            }
+        }
+    }
+
+    /// Four output pixels at a time, one in each 128-bit lane. `TAPS` is
+    /// `axis.taps`, or zero if not known when compiling.
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn resample<const TAPS: usize>(axis: &Axis, tmp: &[i16], out: &mut [u32]) {
+        let shuffle = _mm512_broadcast_i32x4(_mm_setr_epi8(
+            0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+        ));
+        // Repeats each of four weight pairs over its lane.
+        let spread = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+        let taps = if TAPS == 0 { axis.taps } else { TAPS };
+        let fours = out.len() & !3;
+        for x in (0..fours).step_by(4) {
+            let mut acc = _mm512_set1_epi32(1 << 19);
+            let s: [usize; 4] = std::array::from_fn(|i| axis.start[x + i] as usize);
+            let w = &axis.weights[x * taps..][..4 * taps];
+            assert!((s[0].max(s[1]).max(s[2]).max(s[3]) + taps) * 4 <= tmp.len());
+            for k in (0..taps).step_by(2) {
+                // SAFETY: two pixels at start + k lie inside tmp (asserted),
+                // and the weight reads inside `w`.
+                let (v, w) = unsafe {
+                    let load = |s: usize| _mm_loadu_si128(tmp.as_ptr().add((s + k) * 4).cast());
+                    let v = _mm512_castsi128_si512(load(s[0]));
+                    let v = _mm512_inserti32x4::<1>(v, load(s[1]));
+                    let v = _mm512_inserti32x4::<2>(v, load(s[2]));
+                    let v = _mm512_inserti32x4::<3>(v, load(s[3]));
+                    let w = if taps == 2 {
+                        _mm_loadu_si128(w.as_ptr().cast())
+                    } else {
+                        let pair = |i: usize| w.as_ptr().add(i * taps + k).cast::<i32>();
+                        _mm_setr_epi32(
+                            pair(0).read_unaligned(),
+                            pair(1).read_unaligned(),
+                            pair(2).read_unaligned(),
+                            pair(3).read_unaligned(),
+                        )
+                    };
+                    (v, w)
+                };
+                let w = _mm512_permutexvar_epi32(spread, _mm512_castsi128_si512(w));
+                let v = _mm512_shuffle_epi8(v, shuffle);
+                acc = _mm512_add_epi32(acc, _mm512_madd_epi16(v, w));
+            }
+            let v = _mm512_srai_epi32(acc, 20);
+            let v = _mm512_max_epi32(v, _mm512_setzero_si512());
+            let out = &mut out[x..x + 4];
+            // SAFETY: `out` is 4 pixels, the size of the result.
+            unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), _mm512_cvtusepi32_epi8(v)) };
+        }
+        super::horizontal(axis, tmp, fours, out);
     }
 }
 

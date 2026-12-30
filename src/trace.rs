@@ -39,7 +39,7 @@ pub fn now() -> u64 {
 pub fn print(what: std::fmt::Arguments<'_>) {
     let t = now();
     let since = t.saturating_sub(START.load(Ordering::Relaxed));
-    eprintln!(
+    rivvc::errln!(
         "trace {}.{:06} +{:8.3} ms  {what}",
         t / 1_000_000_000,
         t % 1_000_000_000 / 1000,
