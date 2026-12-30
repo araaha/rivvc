@@ -265,11 +265,11 @@ fn convert(api: &Avif, image: &AvifImage, threads: c_int) -> Result<Image, Decod
     }
     if image.transform_flags & TRANSFORM_IROT != 0 {
         // Quarter turns anticlockwise, as the EXIF orientation doing the same.
-        out = exif::orient(out, [1, 8, 3, 6][usize::from(image.irot_angle & 3)])?;
+        out = exif::orient(out, [1, 8, 3, 6][usize::from(image.irot_angle & 3)], true)?;
     }
     if image.transform_flags & TRANSFORM_IMIR != 0 {
         // Axis 0 exchanges top and bottom, 1 left and right.
-        out = exif::orient(out, if image.imir_axis == 0 { 4 } else { 2 })?;
+        out = exif::orient(out, if image.imir_axis == 0 { 4 } else { 2 }, true)?;
     }
     out.opaque = !has_alpha || is_opaque(&out.pixels);
     Ok(out)

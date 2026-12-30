@@ -339,5 +339,35 @@ impl Rows<'_> {
     }
 }
 
+/// `img` resampled to exactly `width` x `height`. The alpha stays
+/// premultiplied: nothing is composited. Runs on the calling thread.
+///
+/// All sizes must be non-zero, and `img.pixels` as long as they say.
+pub fn downscale(img: &Image, width: u32, height: u32) -> Image {
+    let (sw, sh) = (img.width as usize, img.height as usize);
+    let (w, h) = (width as usize, height as usize);
+    assert!(sw > 0 && sh > 0 && w > 0 && h > 0);
+    let src = &img.pixels[..sw * sh];
+    let scaler = Scaler::new(
+        (sw, sh),
+        (w as u64, h as u64),
+        (0, w),
+        (0, h),
+        Simd::detect(),
+    );
+    let mut tmp = scaler.scratch();
+    let mut pixels = vec![0; w * h];
+    for (y, row) in pixels.chunks_exact_mut(w).enumerate() {
+        let cols = scaler.cols();
+        scaler.row(|i| &src[i * sw..][cols.clone()], y, &mut tmp, row);
+    }
+    Image {
+        width,
+        height,
+        pixels,
+        opaque: img.opaque,
+    }
+}
+
 #[cfg(test)]
 mod tests;
