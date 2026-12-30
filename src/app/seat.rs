@@ -197,7 +197,9 @@ impl App {
             return;
         }
         let now = Instant::now();
-        let matches = self.engine.feed(&self.keys, Mode::Viewer, input, now);
+        let matches = self
+            .engine
+            .feed(&self.config.keys, Mode::Viewer, input, now);
         // What the key did by itself can be repeated by holding it, without
         // the count.
         let repeating = matches
@@ -223,7 +225,7 @@ impl App {
     pub(super) fn keys_tick(&mut self) {
         let now = Instant::now();
         if self.engine.deadline().is_some_and(|at| now >= at) {
-            let matches = self.engine.timeout(&self.keys, Mode::Viewer, now);
+            let matches = self.engine.timeout(&self.config.keys, Mode::Viewer, now);
             self.run(matches);
         }
     }

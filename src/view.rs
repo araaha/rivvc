@@ -99,6 +99,10 @@ pub struct View {
     centre: (f64, f64),
     orientation: Orientation,
     antialias: bool,
+    /// What a new image is shown with.
+    default_mode: Mode,
+    /// A new image is shown with the zoom of the last one instead.
+    keep_zoom: bool,
 }
 
 impl View {
@@ -111,13 +115,32 @@ impl View {
             centre: (0.5, 0.5),
             orientation: Orientation::default(),
             antialias: true,
+            default_mode: Mode::Fit,
+            keep_zoom: false,
         }
     }
 
-    /// Shows another image: fit, centred and upright. Antialiasing stays.
+    /// Sets the zoom new images get, and this one.
+    pub fn set_zoom_policy(&mut self, default_mode: Mode, keep_zoom: bool) {
+        self.default_mode = default_mode;
+        self.keep_zoom = keep_zoom;
+        self.set_mode(default_mode);
+    }
+
+    /// Shows another image: centred, upright and in the default mode, unless
+    /// the zoom is kept. Antialiasing stays.
     pub fn set_image(&mut self, width: u32, height: u32) {
+        let (mode, manual_zoom) = if self.keep_zoom {
+            (self.mode, self.manual_zoom)
+        } else {
+            (Some(self.default_mode), 1.0)
+        };
         *self = Self {
+            mode,
+            manual_zoom,
             antialias: self.antialias,
+            default_mode: self.default_mode,
+            keep_zoom: self.keep_zoom,
             ..Self::new(width, height, self.window.0, self.window.1)
         };
     }

@@ -352,7 +352,7 @@ impl std::error::Error for BindError {}
 type Bindings = BTreeMap<Vec<Key>, Action>;
 
 /// The bindings of each mode. `Default` gives the built-in ones.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
     viewer: Bindings,
     gallery: Bindings,

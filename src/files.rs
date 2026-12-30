@@ -55,6 +55,41 @@ pub fn collect(args: &[OsString]) -> (Vec<PathBuf>, Vec<CollectError>) {
     (out, errors)
 }
 
+/// The files of the folder `file` is in, with any that cannot be read, and the
+/// position of `file` among them.
+pub fn collect_adjacent(file: &Path) -> (Vec<PathBuf>, Vec<CollectError>, usize) {
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or(Path::new("."));
+    let mut paths = Vec::new();
+    let errors: Vec<_> = list_dir(dir, &mut paths)
+        .err()
+        .map(|source| CollectError {
+            path: dir.to_path_buf(),
+            source,
+        })
+        .into_iter()
+        .collect();
+    // Keeps names as they were given.
+    if parent.is_none() {
+        for path in &mut paths {
+            if let Ok(name) = path.strip_prefix(".") {
+                *path = name.to_path_buf();
+            }
+        }
+    }
+    let name = file.file_name();
+    let index = paths.iter().position(|p| p.file_name() == name);
+    // A hidden file is not listed.
+    let index = index.unwrap_or_else(|| {
+        let bytes = |p: &Path| p.file_name().map_or(&[][..], |n| n.as_bytes()).to_vec();
+        let wanted = bytes(file);
+        let at = paths.partition_point(|p| natural_cmp(&bytes(p), &wanted).is_lt());
+        paths.insert(at, file.to_path_buf());
+        at
+    });
+    (paths, errors, index)
+}
+
 /// Appends the visible regular files (and symlinks to them) of `dir`, in
 /// natural order.
 fn list_dir(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -150,6 +185,25 @@ mod tests {
     fn sorted(mut v: Vec<&[u8]>) -> Vec<&[u8]> {
         v.sort_by(|a, b| natural_cmp(a, b));
         v
+    }
+
+    #[test]
+    fn adjacent_files_include_a_hidden_one() {
+        let dir = std::env::temp_dir().join(format!("rivvc-adjacent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a", "c", ".b"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        for (file, want, at) in [("c", vec!["a", "c"], 1), (".b", vec![".b", "a", "c"], 0)] {
+            let (paths, errors, index) = collect_adjacent(&dir.join(file));
+            let names: Vec<_> = paths.iter().map(|p| p.file_name().unwrap()).collect();
+            assert!(errors.is_empty());
+            assert_eq!(
+                (names, index),
+                (want.iter().map(|n| n.as_ref()).collect(), at)
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

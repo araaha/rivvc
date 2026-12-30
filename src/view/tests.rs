@@ -195,3 +195,17 @@ fn rotation_swaps_the_size_and_follows_the_centre() {
     assert_eq!(v.orientation(), Orientation::default());
     assert_eq!(v.mode(), Some(Mode::Fit));
 }
+
+#[test]
+fn new_images_follow_the_zoom_policy() {
+    let mut view = View::new(100, 100, 200, 200);
+    view.set_zoom_policy(Mode::Optimal, false);
+    view.set_mode(Mode::Width);
+    view.set_image(50, 50);
+    assert_eq!(view.mode(), Some(Mode::Optimal));
+    view.set_zoom_policy(Mode::Fit, true);
+    view.zoom_in();
+    let zoom = view.zoom();
+    view.set_image(400, 300);
+    assert_eq!((view.mode(), view.zoom()), (None, zoom));
+}

@@ -8,6 +8,10 @@
 //! ```toml
 //! background = "#242424"        # window background
 //! scale = "fit"                 # "optimal", "fit", "fill", "width", "height"
+//! [viewer]
+//! memory_limit = 512            # MB of decoded images kept
+//! adjacent = false              # one file argument browses its folder
+//! keep_zoom = false             # zoom carries over between images
 //! [font]
 //! family = "MesloLGS NF"        # a family name or the path of a font file
 //! size = 14                     # 4 to 200; integer or float
@@ -72,7 +76,7 @@ const MAX_LIMIT: i64 = 1 << 20;
 /// Ten minutes, in milliseconds.
 const MAX_TIMEOUT: i64 = 600_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub bar: BarStyle,
     pub thumbnails: Thumbnails,
@@ -81,6 +85,7 @@ pub struct Config {
     /// The window background.
     pub background: Color,
     pub scale: ScaleMode,
+    pub viewer: Viewer,
 }
 
 impl Default for Config {
@@ -92,6 +97,28 @@ impl Default for Config {
             font: Font::default(),
             background: 0xff24_2424,
             scale: ScaleMode::Fit,
+            viewer: Viewer::default(),
+        }
+    }
+}
+
+/// The image viewer itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Viewer {
+    /// Of the decoded images held in memory, in MB.
+    pub memory_limit: u64,
+    /// A single file argument browses its whole folder, starting there.
+    pub adjacent: bool,
+    /// The zoom mode carries over from one image to the next.
+    pub keep_zoom: bool,
+}
+
+impl Default for Viewer {
+    fn default() -> Self {
+        Self {
+            memory_limit: 512,
+            adjacent: false,
+            keep_zoom: false,
         }
     }
 }
@@ -213,6 +240,7 @@ impl Config {
             match entry.key.as_str() {
                 "background" => set(&mut self.background, w.color(entry)),
                 "scale" => set(&mut self.scale, w.scale(entry)),
+                "viewer" => w.table(entry, |w, e| self.viewer.read(e, w)),
                 "font" => w.table(entry, |w, e| self.font.read(e, w)),
                 "bar" => w.table(entry, |w, e| read_bar(&mut self.bar, e, w)),
                 "thumbnails" => w.table(entry, |w, e| self.thumbnails.read(e, w)),
@@ -249,6 +277,17 @@ impl Font {
     }
 }
 
+impl Viewer {
+    fn read(&mut self, entry: &Entry, w: &mut Warnings) {
+        match entry.key.as_str() {
+            "memory_limit" => set(&mut self.memory_limit, w.limit(entry)),
+            "adjacent" => set(&mut self.adjacent, w.boolean(entry)),
+            "keep_zoom" => set(&mut self.keep_zoom, w.boolean(entry)),
+            _ => w.unknown(entry.pos, &entry.value, &entry.key),
+        }
+    }
+}
+
 impl Thumbnails {
     fn read(&mut self, entry: &Entry, w: &mut Warnings) {
         match entry.key.as_str() {
@@ -272,10 +311,7 @@ impl Thumbnails {
 
 fn read_bar(bar: &mut BarStyle, entry: &Entry, w: &mut Warnings) {
     match entry.key.as_str() {
-        "visible" => match entry.value.data {
-            Data::Boolean(visible) => bar.visible = visible,
-            _ => w.expected(entry, "true or false"),
-        },
+        "visible" => set(&mut bar.visible, w.boolean(entry)),
         "position" => match w.string(entry) {
             Some("top") => bar.position = Position::Top,
             Some("bottom") => bar.position = Position::Bottom,
@@ -384,6 +420,16 @@ impl Warnings {
         match &entry.value.data {
             Data::Table(table) => table.iter().for_each(|e| read(self, e)),
             _ => self.expected(entry, "a table"),
+        }
+    }
+
+    fn boolean(&mut self, entry: &Entry) -> Option<bool> {
+        match entry.value.data {
+            Data::Boolean(b) => Some(b),
+            _ => {
+                self.expected(entry, "true or false");
+                None
+            }
         }
     }
 

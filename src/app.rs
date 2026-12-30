@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use rivvc::action::Action;
 use rivvc::browse::{Browser, Opened};
-use rivvc::keymap::{Engine, Keymap};
+use rivvc::config::Config;
+use rivvc::keymap::Engine;
 use rivvc::render::{self, CpuRenderer, Renderer};
 use rivvc::repeat::Repeat;
 use rivvc::view::{Placement, View};
@@ -22,7 +23,6 @@ use crate::wl::wire::{Args, Header, Malformed};
 use crate::wl::{DISPLAY, Interface, event, request};
 use crate::xkb;
 
-const BACKGROUND: u32 = 0xff24_2424;
 /// Logical window size when the compositor leaves it to us.
 const DEFAULT_SIZE: (u32, u32) = (960, 640);
 /// Largest buffer side in pixels.
@@ -237,7 +237,8 @@ struct App {
     repeat: Repeat,
     /// What the key being repeated does.
     repeating: Option<Action>,
-    keys: Keymap,
+    /// Its bindings, colours and limits.
+    config: Config,
     engine: Engine,
 
     browser: Option<Browser>,
@@ -250,7 +251,7 @@ struct App {
 
 /// Opens the window and runs until it is closed. `decoded` reaches the end of
 /// the stream once `decoder` has finished.
-pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Error> {
+pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) -> Result<(), Error> {
     let mut objects = Objects::new();
     let registry = objects.create(Interface::Registry);
     let registry_done = objects.create(Interface::Callback);
@@ -286,7 +287,7 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
         modifiers: xkb::Modifiers::default(),
         repeat: Repeat::new(),
         repeating: None,
-        keys: Keymap::default(),
+        config,
         engine: Engine::new(),
         browser: None,
         view: View::new(1, 1, 1, 1),
@@ -294,6 +295,8 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
         renderer: CpuRenderer,
         quit: false,
     };
+    let mode = seat::view_mode(app.config.scale);
+    app.view.set_zoom_policy(mode, app.config.viewer.keep_zoom);
     app.conn
         .request(DISPLAY, request::DISPLAY_GET_REGISTRY)
         .uint(registry);
@@ -359,7 +362,9 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
             && let Some((thread, _)) = decoder.take()
         {
             let opened = thread.join().ok().flatten().ok_or(Error::NoImage)?;
-            let browser = Browser::new(opened).map_err(|e| Error::Io("cannot browse", e))?;
+            let limit = usize::try_from(app.config.viewer.memory_limit)
+                .map_or(usize::MAX, |mb| mb.saturating_mul(1 << 20));
+            let browser = Browser::new(opened, limit).map_err(|e| Error::Io("cannot browse", e))?;
             app.browser = Some(browser);
             app.image_changed();
         }
@@ -807,7 +812,8 @@ impl App {
             buffer.map.pixels_mut(),
             w,
             h,
-            BACKGROUND,
+            // The window itself is opaque.
+            self.config.background | 0xff00_0000,
         );
         trace!(
             "render end {w}x{h}, {:.3} ms",

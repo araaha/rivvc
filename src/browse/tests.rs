@@ -76,7 +76,7 @@ fn fixture(count: usize, bad: &[usize], budget: usize, limit: usize) -> Fixture 
 }
 
 fn fixture_of(paths: Vec<PathBuf>, budget: usize, limit: usize) -> Fixture {
-    let opened = open_paths(paths, fake).unwrap();
+    let opened = open_paths(paths, 0, fake).unwrap();
     let gate = Arc::new(Gate::default());
     let (tx, started) = mpsc::channel();
     // The "file" holds its own name.
@@ -174,8 +174,8 @@ fn opening_skips_broken_files() {
     assert_eq!(f.browser.position(), 2);
     assert_eq!(f.browser.bad, [true, true, false, false]);
     assert_eq!(f.browser.name(), "2");
-    assert!(open_paths(vec!["0-bad".into()], fake).is_none());
-    assert!(open_paths(Vec::new(), fake).is_none());
+    assert!(open_paths(vec!["0-bad".into()], 0, fake).is_none());
+    assert!(open_paths(Vec::new(), 0, fake).is_none());
 }
 
 #[test]

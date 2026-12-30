@@ -13,7 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
-use crate::cache::{Cache, MEMORY_LIMIT, Value, levels_bytes};
+use crate::cache::{Cache, Value, levels_bytes};
 use crate::decode::{self, DecodeError, Image};
 use crate::{files, render};
 
@@ -53,20 +53,31 @@ pub struct Opened {
 
 /// Collects the files and decodes the first good one, reporting problems to
 /// stderr. `None` if nothing can be decoded; that has been reported too.
-pub fn open(args: &[OsString]) -> Option<Opened> {
-    let (paths, errors) = files::collect(args);
+///
+/// With `adjacent`, a single file argument stands for its whole folder,
+/// starting at that file.
+pub fn open(args: &[OsString], adjacent: bool) -> Option<Opened> {
+    let (paths, errors, start) = match args {
+        [file] if adjacent && Path::new(file).is_file() => files::collect_adjacent(Path::new(file)),
+        _ => {
+            let (paths, errors) = files::collect(args);
+            (paths, errors, 0)
+        }
+    };
     for e in errors {
         eprintln!("rivvc: {e}");
     }
-    open_paths(paths, decode::decode_file)
+    open_paths(paths, start, decode::decode_file)
 }
 
 fn open_paths(
     paths: Vec<PathBuf>,
+    start: usize,
     decode: impl Fn(&Path) -> Result<Image, DecodeError>,
 ) -> Option<Opened> {
     let mut bad = vec![false; paths.len()];
-    for (index, path) in paths.iter().enumerate() {
+    for index in (start..paths.len()).chain(0..start.min(paths.len())) {
+        let path = &paths[index];
         match decode(path) {
             Ok(image) => {
                 return Some(Opened {
@@ -302,8 +313,9 @@ pub struct Browser {
 }
 
 impl Browser {
-    /// Cheap: no threads are started and nothing is decoded.
-    pub fn new(opened: Opened) -> io::Result<Self> {
+    /// Cheap: no threads are started and nothing is decoded. `memory_limit` is
+    /// in bytes.
+    pub fn new(opened: Opened, memory_limit: usize) -> io::Result<Self> {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let limit = (cores / 4).clamp(1, 4);
         let loader = Loader {
@@ -311,7 +323,7 @@ impl Browser {
             dimensions: Box::new(decode::dimensions),
             decode: Box::new(decode::decode_bytes),
         };
-        Self::build(opened, loader, MEMORY_LIMIT, limit)
+        Self::build(opened, loader, memory_limit, limit)
     }
 
     fn build(opened: Opened, loader: Loader, budget: usize, limit: usize) -> io::Result<Self> {

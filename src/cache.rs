@@ -6,8 +6,6 @@ use std::sync::Arc;
 
 use crate::decode::Image;
 
-/// Default budget for decoded pixels, in bytes (`memory_limit`).
-pub const MEMORY_LIMIT: usize = 512 << 20;
 /// Images with more pixels than this get levels (see `render::shrink_levels`).
 const LEVELS_ABOVE: usize = 12_500_000;
 

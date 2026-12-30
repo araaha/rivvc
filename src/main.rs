@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::thread;
 
 use rivvc::browse;
+use rivvc::config::Config;
 
 use crate::app::Error;
 use crate::trace::trace;
@@ -35,6 +36,13 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<OsString>) -> Result<(), Error> {
+    // A small file at most, so read before anything depends on it.
+    let (config, warnings) = Config::load();
+    for warning in warnings {
+        eprintln!("rivvc: {warning}");
+    }
+    trace!("config loaded");
+    let adjacent = config.viewer.adjacent;
     // The image is decoded while we talk to the compositor. The thread's end of
     // the pair closes when it is done, which wakes the event loop.
     let (decoded, done) =
@@ -43,7 +51,7 @@ fn run(args: Vec<OsString>) -> Result<(), Error> {
         .name("rivvc-decode".into())
         .spawn(move || {
             let _done = done;
-            let opened = browse::open(&args);
+            let opened = browse::open(&args, adjacent);
             trace!("decode done");
             opened
         })
@@ -53,5 +61,5 @@ fn run(args: Vec<OsString>) -> Result<(), Error> {
         Err(e) => return Err(Error::Io("cannot connect to Wayland", e)),
     };
     trace!("wayland connected");
-    app::run(conn, decoder, decoded)
+    app::run(conn, config, decoder, decoded)
 }
