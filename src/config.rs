@@ -39,6 +39,11 @@
 //!
 //! Colors are `#rrggbb` or `#rrggbbaa`. For key sequences see [`crate::keymap`]
 //! and for actions [`crate::action`].
+//!
+//! A binding that is a prefix of longer ones waits for `[keys] timeout` before
+//! it acts. This includes the defaults: `"g"` in the gallery waits while `gg`,
+//! `gm`, `gH` and `gL` remain, and so does `"["` with `"[m"`. To make it act at
+//! once, set the longer ones to `"none"`.
 
 use std::env;
 use std::ffi::OsString;
@@ -422,7 +427,7 @@ impl Warnings {
         scale
     }
 
-    /// A list of module names; unknown ones are left out.
+    /// A list of module names; unknown and repeated ones are left out.
     fn modules(&mut self, entry: &Entry) -> Option<Vec<Module>> {
         let Data::Array(items) = &entry.value.data else {
             self.expected(entry, "a list of module names");
@@ -432,6 +437,9 @@ impl Warnings {
         for item in items {
             match &item.data {
                 Data::String(name) => match Module::parse(name) {
+                    Some(module) if modules.contains(&module) => {
+                        self.add(item.pos, format!("duplicate module {name:?}"));
+                    }
                     Some(module) => modules.push(module),
                     None => self.add(item.pos, format!("unknown module {name:?}")),
                 },

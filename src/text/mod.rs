@@ -4,11 +4,12 @@ mod fontconfig;
 mod freetype;
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
@@ -24,9 +25,13 @@ const MAX_PX: u32 = 512;
 const MAX_GLYPHS: usize = 4096;
 const ELLIPSIS: char = '…';
 const CACHE_MAGIC: &[u8] = b"rivvc-font-1\0";
-/// How long a cached fallback is trusted, so that installing the requested
-/// family takes effect.
+/// How long a cached fallback or generic family is trusted, so that installing
+/// a font or changing the system's preferences takes effect.
 const FALLBACK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Larger than any cache file that is written.
+const MAX_CACHE_SIZE: u64 = 8 * 1024;
+/// FreeType's `FT_Err_Cannot_Open_Resource`.
+const CANNOT_OPEN: i32 = 1;
 
 #[derive(Debug)]
 pub enum Error {
@@ -200,11 +205,13 @@ pub struct TextRenderer {
     current: u32,
     glyphs: HashMap<(char, u32), Glyph>,
     metrics: HashMap<u32, Metrics>,
+    /// The requested family was not found.
+    fallback: bool,
 }
 
 impl TextRenderer {
-    /// `family` is a family name or the absolute path of a font file; `size`
-    /// is in logical pixels.
+    /// `family` is a family name or the path of a font file, absolute or
+    /// starting with `~/`; `size` is in logical pixels.
     pub fn new(family: &str, size: f32) -> Result<Self, Error> {
         Self::with_cache_dir(family, size, default_cache_dir().as_deref())
     }
@@ -215,18 +222,20 @@ impl TextRenderer {
         size: f32,
         cache_dir: Option<&Path>,
     ) -> Result<Self, Error> {
-        if Path::new(family).is_absolute() {
-            return Self::from_file(Path::new(family), 0, size);
+        if let Some(path) = font_path(family, std::env::var_os("HOME"))? {
+            return Self::from_file(&path, 0, size);
         }
         let cache = cache_dir.map(|dir| (dir, cache_file(dir, family)));
         if let Some((_, file)) = &cache
-            && let Some((path, index)) = read_cache(file, family)
-            && let Ok(renderer) = Self::from_file(&path, index, size)
+            && let Some((path, index, fallback)) = read_cache(file, family)
+            && let Ok(mut renderer) = Self::from_file(&path, index, size)
         {
+            renderer.fallback = fallback;
             return Ok(renderer);
         }
         let found = fontconfig::find(family).map_err(Error::Lookup)?;
-        let renderer = Self::from_file(&found.path, found.index, size)?;
+        let mut renderer = Self::from_file(&found.path, found.index, size)?;
+        renderer.fallback = found.fallback;
         if let Some((dir, file)) = &cache {
             // The cache only saves time, so failing to write it is no error.
             let _ = write_cache(dir, file, family, &found);
@@ -236,6 +245,10 @@ impl TextRenderer {
 
     pub fn from_file(path: &Path, index: i32, size: f32) -> Result<Self, Error> {
         let fail = |code| Error::Font(path.to_owned(), code);
+        // FreeType would wait forever for the other end of a FIFO.
+        if !path.is_file() {
+            return Err(fail(CANNOT_OPEN));
+        }
         let face = Face::open(path, index).map_err(fail)?;
         let size = if size.is_finite() && size > 0.0 {
             size
@@ -248,12 +261,18 @@ impl TextRenderer {
             current: 0,
             glyphs: HashMap::new(),
             metrics: HashMap::new(),
+            fallback: false,
         };
         // Reports a face without usable sizes now rather than drawing nothing.
         let px = renderer.px(1.0);
         renderer.face.set_size(px).map_err(fail)?;
         renderer.current = px;
         Ok(renderer)
+    }
+
+    /// Whether the requested family was not found and another font is used.
+    pub fn is_fallback(&self) -> bool {
+        self.fallback
     }
 
     /// The pixel size on a display of this scale.
@@ -426,6 +445,27 @@ fn pixels(pen: i64) -> u32 {
     u32::try_from((pen.max(0) + 63) >> 6).unwrap_or(u32::MAX)
 }
 
+/// The file that `family` names, or `None` if it is a family name.
+fn font_path(family: &str, home: Option<OsString>) -> Result<Option<PathBuf>, Error> {
+    if let Some(rest) = family.strip_prefix("~/") {
+        let home = home
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or(Error::Lookup("cannot expand ~ in the font path: no HOME"))?;
+        // Not `join`, which an extra slash would turn into replacing `home`.
+        return Ok(Some(home.join(rest.trim_start_matches('/'))));
+    }
+    if Path::new(family).is_absolute() {
+        Ok(Some(family.into()))
+    } else if family.contains('/') {
+        Err(Error::Lookup(
+            "a font path must be absolute or start with ~/",
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 fn default_cache_dir() -> Option<PathBuf> {
     // The XDG specification says to ignore relative paths.
     let absolute = |name| {
@@ -446,12 +486,24 @@ fn cache_file(dir: &Path, family: &str) -> PathBuf {
     dir.join(format!("font-{hash:016x}"))
 }
 
-/// The font path and face index recorded for `family`, if still usable.
+/// The font path, face index and fallback flag recorded for `family`, if still
+/// usable.
 ///
 /// The format is the magic, a fallback byte, the index, the family's length
 /// and bytes, then the path's length and bytes; numbers are little-endian u32.
-fn read_cache(file: &Path, family: &str) -> Option<(PathBuf, i32)> {
-    let data = fs::read(file).ok()?;
+fn read_cache(file: &Path, family: &str) -> Option<(PathBuf, i32, bool)> {
+    // O_NONBLOCK keeps open() from waiting for the other end of a FIFO.
+    let handle = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(file)
+        .ok()?;
+    let info = handle.metadata().ok()?;
+    if !info.is_file() {
+        return None;
+    }
+    let mut data = Vec::new();
+    handle.take(MAX_CACHE_SIZE).read_to_end(&mut data).ok()?;
     let rest = data.strip_prefix(CACHE_MAGIC)?;
     let (&fallback, rest) = rest.split_first()?;
     let (index, rest) = rest.split_first_chunk::<4>()?;
@@ -461,15 +513,19 @@ fn read_cache(file: &Path, family: &str) -> Option<(PathBuf, i32)> {
     if name != family.as_bytes() || path.len() != u32::from_le_bytes(*len) as usize {
         return None;
     }
-    if fallback != 0 {
-        let written = fs::metadata(file).ok()?.modified().ok()?;
+    if fallback != 0 || fontconfig::is_generic(family) {
+        let written = info.modified().ok()?;
         let age = SystemTime::now().duration_since(written).ok()?;
         if age > FALLBACK_TTL {
             return None;
         }
     }
     let path = PathBuf::from(OsStr::from_bytes(path));
-    (path.is_absolute() && path.is_file()).then_some((path, i32::from_le_bytes(*index)))
+    (path.is_absolute() && path.is_file()).then_some((
+        path,
+        i32::from_le_bytes(*index),
+        fallback != 0,
+    ))
 }
 
 fn write_cache(

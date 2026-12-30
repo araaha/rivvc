@@ -74,7 +74,7 @@ font = { family = "Mono", size = 10.5 }
 visible = false
 position = "top"
 left = []
-center = ["path", "path"]
+center = ["path"]
 right = ["order-modified"]
 [bar.colors]
 background = "#AbCdEf"
@@ -100,7 +100,7 @@ viewer = { "zz" = "quit", "q" = "" }
     assert!(!bar.visible);
     assert_eq!(bar.position, Position::Top);
     assert_eq!(bar.left, []);
-    assert_eq!(bar.center, [Module::Path, Module::Path]);
+    assert_eq!(bar.center, [Module::Path]);
     assert_eq!(bar.right, [Module::OrderModified]);
     assert_eq!(bar.background, 0xffab_cdef);
     assert_eq!(bar.foreground, 0);
@@ -221,6 +221,16 @@ fn warns_and_carries_on() {
             "4:3: unknown key \"nope\"",
         ]
     );
+}
+
+#[test]
+fn repeated_modules_are_skipped() {
+    let (config, warnings) =
+        Config::parse("[bar]\nleft = [\"name\", \"name\"]\nright = [\"name\"]");
+    assert_eq!(config.bar.left, [Module::Name]);
+    assert_eq!(config.bar.right, [Module::Name]);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].pos.is_some());
 }
 
 #[test]

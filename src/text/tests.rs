@@ -71,7 +71,7 @@ fn cache_round_trip() {
     write_cache(&dir, &file, "Some Family", &found).unwrap();
     assert_eq!(
         read_cache(&file, "Some Family"),
-        Some((font.clone(), 0x10002))
+        Some((font.clone(), 0x10002, false))
     );
     assert_eq!(read_cache(&file, "Other"), None);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -86,23 +86,32 @@ fn cache_round_trip() {
     assert_eq!(read_cache(&file, "Some Family"), None);
 }
 
-#[test]
-fn old_fallbacks_expire() {
-    let temp = TempDir::new("fallback");
+/// Whether a cache entry is still read after `FALLBACK_TTL`.
+fn survives_expiry(family: &str, fallback: bool) -> bool {
+    let temp = TempDir::new(&format!("expiry-{family}-{fallback}"));
     let font = temp.0.join("font");
     fs::write(&font, b"x").unwrap();
     let found = fontconfig::Match {
         path: font,
         index: 0,
-        fallback: true,
+        fallback,
     };
-    let file = cache_file(&temp.0, "x");
-    write_cache(&temp.0, &file, "x", &found).unwrap();
-    assert!(read_cache(&file, "x").is_some());
+    let file = cache_file(&temp.0, family);
+    write_cache(&temp.0, &file, family, &found).unwrap();
+    assert!(read_cache(&file, family).is_some());
     let old = SystemTime::now() - FALLBACK_TTL * 2;
     let handle = fs::File::options().write(true).open(&file).unwrap();
     handle.set_modified(old).unwrap();
-    assert!(read_cache(&file, "x").is_none());
+    read_cache(&file, family).is_some()
+}
+
+#[test]
+fn old_fallbacks_and_generic_families_expire() {
+    assert!(!survives_expiry("x", true));
+    for generic in ["monospace", "Sans", "SANS-SERIF", "serif"] {
+        assert!(!survives_expiry(generic, false));
+    }
+    assert!(survives_expiry("x", false));
 }
 
 #[test]
@@ -114,12 +123,47 @@ fn lookup_fills_the_cache_and_recovers_from_a_bad_one() {
     let family = "no such family 7f3a";
     let file = cache_file(&temp.0, family);
     let open = || TextRenderer::with_cache_dir(family, 14.0, Some(&temp.0));
-    assert!(open().is_ok());
-    let (font, _) = read_cache(&file, family).unwrap();
+    assert!(open().unwrap().is_fallback());
+    let (font, _, _) = read_cache(&file, family).unwrap();
+    // From the cache.
+    assert!(open().unwrap().is_fallback());
     fs::write(&file, b"garbage").unwrap();
     assert!(open().is_ok());
     assert!(read_cache(&file, family).is_some());
-    assert!(TextRenderer::new(font.to_str().unwrap(), 14.0).is_ok());
+    let direct = TextRenderer::new(font.to_str().unwrap(), 14.0).unwrap();
+    assert!(!direct.is_fallback());
+}
+
+#[test]
+fn font_paths() {
+    let home = || Some(OsString::from("/h"));
+    let path = |family| font_path(family, home()).unwrap();
+    assert_eq!(path("~/a.ttf"), Some("/h/a.ttf".into()));
+    assert_eq!(path("~//a.ttf"), Some("/h/a.ttf".into()));
+    assert_eq!(path("/a.ttf"), Some("/a.ttf".into()));
+    assert_eq!(path("Some Family"), None);
+    for bad in ["a/b.ttf", "./a.ttf", "~user/a.ttf"] {
+        assert!(matches!(font_path(bad, home()), Err(Error::Lookup(_))));
+    }
+    assert!(font_path("~/a.ttf", None).is_err());
+}
+
+fn fifo(path: &Path) {
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the name is NUL-terminated.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+#[test]
+fn fifos_do_not_block() {
+    let temp = TempDir::new("fifo");
+    let pipe = temp.0.join("pipe");
+    fifo(&pipe);
+    assert!(matches!(
+        TextRenderer::from_file(&pipe, 0, 14.0),
+        Err(Error::Font(..))
+    ));
+    assert_eq!(read_cache(&pipe, "x"), None);
 }
 
 #[test]

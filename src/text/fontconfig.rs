@@ -14,6 +14,10 @@ const INDEX: &CStr = c"index";
 /// Names that are aliases, so the matched family never equals them.
 const GENERIC: [&str; 4] = ["monospace", "sans-serif", "sans", "serif"];
 
+pub(super) fn is_generic(family: &str) -> bool {
+    GENERIC.iter().any(|g| g.eq_ignore_ascii_case(family))
+}
+
 pub(super) struct Match {
     pub path: PathBuf,
     pub index: i32,
@@ -141,7 +145,7 @@ pub(super) fn find(family: &str) -> Result<Match, &'static str> {
         if config.is_null() {
             return Err("fontconfig cannot load its configuration");
         }
-        let generic = GENERIC.iter().any(|g| g.eq_ignore_ascii_case(family));
+        let generic = is_generic(family);
         let found = match api.best(config, family) {
             Some((path, index, exact)) if exact || generic => Some((path, index, false)),
             _ => api
