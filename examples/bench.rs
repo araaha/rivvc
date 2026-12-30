@@ -6,7 +6,7 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rivvc::decode::{Format, Image, decode_bytes, decode_file, sniff};
+use rivvc::decode::{Format, Image, decode_opened_bytes, decode_opened_file, sniff};
 use rivvc::render::{CpuRenderer, Renderer, render_fit, shrink_levels, warm_up};
 use rivvc::view::View;
 
@@ -249,14 +249,14 @@ fn main() {
         for path in lines.iter().step_by((lines.len() / SAMPLE).max(1)) {
             let path = Path::new(path);
             // The first decode warms the page cache; time the second.
-            if let Err(e) = decode_file(path) {
+            if let Err(e) = decode_opened_file(path) {
                 eprintln!("{}: {e}", path.display());
                 failed += 1;
                 continue;
             }
             let data = std::fs::read(path).expect("cannot read image");
             let format = sniff(&data).expect("decoded before");
-            times[format as usize].push(time(|| decode_bytes(&data)));
+            times[format as usize].push(time(|| decode_opened_bytes(&data)));
         }
         println!("-- decode, {} ({failed} failed)", list.display());
         for (format, t) in [

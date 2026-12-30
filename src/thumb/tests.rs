@@ -448,6 +448,7 @@ fn drain(s: &Scheduler) -> Batch {
         let batch = s.take();
         all.ready.extend(batch.ready);
         all.failed.extend(batch.failed);
+        all.on_demand.extend(batch.on_demand);
         if idle {
             return all;
         }
@@ -735,4 +736,55 @@ fn a_removed_cache_is_recreated() {
         assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
     });
     assert!(cache.get(&key(3)).is_some());
+}
+
+#[test]
+fn svg_gets_a_placeholder_and_is_neither_rendered_nor_stored() {
+    let tmp = Temp::new();
+    let mut items = folder(&tmp, 1);
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/>";
+    let path = tmp.join("a.svg");
+    fs::write(&path, svg).unwrap();
+    items.push(Item { id: 1, path });
+    let cache = tmp.join("cache");
+    let s = scheduler(Some(cache.clone()), 64, Background::Folder);
+    s.set_items(items.clone());
+    s.set_view(view(0..2, 0, Direction::Forward));
+    let batch = drain(&s);
+    assert_eq!(ids(&batch), [0]);
+    assert_eq!(batch.on_demand, [1]);
+    assert!(batch.failed.is_empty());
+    assert!(s.is_on_demand(1) && !s.is_failed(1) && !s.is_on_demand(0));
+    assert!(s.get(1).is_none());
+    // Not tried again, and still known after reordering and renaming.
+    let renamed = tmp.join("b.svg");
+    fs::rename(&items[1].path, &renamed).unwrap();
+    items[1].path = renamed;
+    items.reverse();
+    s.set_items(items.clone());
+    assert!(s.is_on_demand(1));
+    s.set_view(view(0..2, 1, Direction::Backward));
+    assert!(drain(&s).on_demand.is_empty());
+    // Opened and handed in by the viewer, it gets a thumbnail.
+    let stamp = Stamp::of(&items[0].path).unwrap();
+    let other = scheduler(None, 64, Background::Folder);
+    other.set_items(items.clone());
+    other.set_view(view(0..2, 0, Direction::Forward));
+    drain(&other);
+    other.offer(1, Arc::new(image(8, 8, 0xff30_80d0)), stamp);
+    assert_eq!(ids(&drain(&other)), [1]);
+    assert!(!other.is_on_demand(1));
+    drop(s);
+    let disk = DiskCache::open(&cache, 64).unwrap();
+    assert!(!disk.contains(&stamp));
+    drop(disk);
+    // Changed into something else, it is loaded.
+    let s = scheduler(None, 64, Background::Folder);
+    s.set_items(items.clone());
+    s.set_view(view(0..2, 0, Direction::Forward));
+    drain(&s);
+    fs::copy(&items[1].path, &items[0].path).unwrap();
+    s.invalidate(1);
+    assert!(!s.is_on_demand(1));
+    assert_eq!(ids(&drain(&s)), [1]);
 }

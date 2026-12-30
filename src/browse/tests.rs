@@ -1,4 +1,5 @@
-//! A file name such as `3` or `3-bad` stands for the whole file.
+//! A file name such as `3` or `3-bad` stands for the whole file. One ending in
+//! `-svg` is decoded on demand only.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -110,6 +111,7 @@ fn fixture_of(paths: Vec<PathBuf>, budget: usize, limit: usize) -> Fixture {
                 peak_bytes: peak(name),
             })
         }),
+        on_demand: Box::new(|data| name(data).to_str().unwrap().ends_with("-svg")),
         decode,
     };
     let browser = Browser::build(opened, loader, budget, limit).unwrap();
@@ -539,4 +541,147 @@ fn a_decode_needing_much_working_memory_is_preloaded_only_with_room_for_it() {
     f.browser.drawn();
     f.settle();
     assert_eq!(f.cached(), [0, 1, 2]);
+}
+
+#[test]
+fn files_decoded_on_demand_are_not_preloaded_nor_read_again() {
+    let paths = named(&["0", "1-svg", "2", "3-svg", "4"]);
+    let mut f = fixture_of(paths, 1 << 20, 2);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let log = reads.clone();
+    let shared = Arc::get_mut(&mut f.browser.shared).unwrap();
+    shared.loader.read = Box::new(move |path| {
+        log.lock().unwrap().push(number(path));
+        Ok(path.to_str().unwrap().into())
+    });
+    for _ in 0..3 {
+        f.browser.drawn();
+        f.settle();
+    }
+    assert_eq!(f.cached(), [0, 2, 4]);
+    let mut started = f.started();
+    started.sort_unstable();
+    assert_eq!(started, [2, 4]);
+    let mut read = reads.lock().unwrap().clone();
+    read.sort_unstable();
+    assert_eq!(read, [1, 2, 3, 4]);
+    assert!(!f.browser.bad.iter().any(|&bad| bad));
+    // Asked for, it is decoded.
+    assert_eq!(f.go(Nav::Next), 1);
+    assert_eq!(f.started(), [1]);
+    f.browser.drawn();
+    f.settle();
+    assert_eq!(f.started(), [] as [usize; 0]);
+}
+
+#[test]
+fn a_preload_being_read_that_turns_out_on_demand_is_shown_when_asked_for() {
+    let mut f = fixture_of(named(&["0", "1-svg", "2"]), 1 << 20, 1);
+    let gate = Arc::new(Gate::default());
+    gate.closed.lock().unwrap().insert(1);
+    let (tx, reading) = mpsc::channel();
+    let shared = Arc::get_mut(&mut f.browser.shared).unwrap();
+    let held = gate.clone();
+    shared.loader.read = Box::new(move |path| {
+        tx.send(number(path)).unwrap();
+        held.pass(number(path));
+        Ok(path.to_str().unwrap().into())
+    });
+    f.browser.drawn();
+    assert_eq!(reading.recv_timeout(Duration::from_secs(10)), Ok(1));
+    assert!(!f.browser.navigate(Nav::Next));
+    gate.open(1);
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert_eq!(f.browser.position(), 1);
+    assert_eq!(f.started(), [1]);
+}
+
+#[test]
+fn a_preload_queued_or_read_that_is_on_demand_is_shown_when_asked_for() {
+    // Still queued: the one thread is busy with 1.
+    let mut f = fixture_of(named(&["0", "1", "2-svg"]), 1 << 20, 1);
+    f.close(&[1]);
+    f.browser.drawn();
+    f.next_started();
+    f.browser.navigate(Nav::Last);
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert_eq!(f.browser.position(), 2);
+    f.gate.open(1);
+
+    // Read, its result not yet taken.
+    let mut f = fixture_of(named(&["0", "1-svg"]), 1 << 20, 1);
+    f.browser.drawn();
+    while f.browser.shared.lock().done.is_empty() {
+        std::thread::yield_now();
+    }
+    assert!(!f.browser.navigate(Nav::Next));
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert_eq!(f.browser.position(), 1);
+    assert_eq!(f.started(), [1]);
+}
+
+#[test]
+fn an_evicted_on_demand_image_is_decoded_only_when_asked_for_again() {
+    // Room for one image besides the one shown.
+    let paths = named(&["0", "1-svg", "2", "3", "4", "5", "6", "7"]);
+    let mut f = fixture_of(paths, 2 * SIZE, 1);
+    assert_eq!(f.go(Nav::Next), 1);
+    assert_eq!(f.go(Nav::Last), 7);
+    assert_eq!(f.go(Nav::At(2)), 2);
+    assert!(!f.cached().contains(&1));
+    f.started();
+    f.browser.drawn();
+    f.settle();
+    assert!(!f.started().contains(&1));
+    assert_eq!(f.go(Nav::Previous), 1);
+    assert_eq!(f.started(), [1]);
+}
+
+#[test]
+fn removing_the_shown_file_shows_an_on_demand_one() {
+    let mut f = fixture_of(named(&["0", "1-svg", "2"]), 1 << 20, 1);
+    f.browser.drawn();
+    f.settle();
+    assert!(!f.browser.remove(&[0]));
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert_eq!(f.browser.path(), Path::new("1-svg"));
+}
+
+#[test]
+fn opened_and_navigated_svg_files_are_rendered() {
+    let dir = std::env::temp_dir().join(format!("rivvc-browse-svg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svg = |width: u32| {
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='2'/>")
+    };
+    let paths = [dir.join("a.svg"), dir.join("b.svg")];
+    std::fs::write(&paths[0], svg(3)).unwrap();
+    std::fs::write(&paths[1], svg(5)).unwrap();
+    let unavailable = matches!(
+        decode::decode_opened_file(&paths[0]),
+        Err(DecodeError::Unavailable(..))
+    );
+    if !unavailable {
+        let args = paths.clone().map(OsString::from);
+        let opened = open(&args, false).unwrap();
+        let mut browser = Browser::new(opened, 1 << 20).unwrap();
+        assert_eq!((browser.position(), browser.image().width), (0, 3));
+        browser.navigate(Nav::Next);
+        let start = Instant::now();
+        while browser.is_pending() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+            browser.process();
+        }
+        assert_eq!((browser.position(), browser.image().width), (1, 5));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

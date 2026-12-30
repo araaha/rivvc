@@ -20,7 +20,7 @@ const WHITE: u32 = 0xffff_ffff;
 /// False, with a note, if the library for `fixture` is not installed. Any other
 /// failure to use it fails the test.
 fn installed(fixture: &[u8]) -> bool {
-    match decode_bytes(fixture) {
+    match decode_opened_bytes(fixture) {
         Err(DecodeError::Unavailable(format, why)) if why.starts_with("cannot load") => {
             eprintln!("skipped: no {format} support here: {why}");
             false
@@ -30,7 +30,7 @@ fn installed(fixture: &[u8]) -> bool {
 }
 
 fn decode(data: &[u8]) -> Image {
-    decode_bytes(data).unwrap()
+    decode_opened_bytes(data).unwrap()
 }
 
 /// Channels within a few steps, for lossy formats and conversions.
@@ -324,7 +324,7 @@ fn svg_hostile_documents() {
         b"<svg xmlns='http://www.w3.org/2000/svg'><rect></svg>",
         b"<svg xmlns='http://www.w3.org/2000/svg'>\0\xff</svg>",
     ] {
-        assert!(decode_bytes(data).is_err());
+        assert!(decode_opened_bytes(data).is_err());
     }
     // Billion laughs.
     let mut bomb = String::from("<!DOCTYPE svg [<!ENTITY a0 'aaaaaaaaaa'>");
@@ -333,7 +333,7 @@ fn svg_hostile_documents() {
         bomb += &format!("<!ENTITY a{i} '{inner}'>");
     }
     bomb += "]><svg xmlns='http://www.w3.org/2000/svg'><text>&a9;</text></svg>";
-    assert!(decode_bytes(bomb.as_bytes()).is_err());
+    assert!(decode_opened_bytes(bomb.as_bytes()).is_err());
     // A tree of references that would draw 10^10 shapes.
     let mut uses = String::from("<g id='u0'><rect width='1' height='1'/></g>");
     for i in 1..=10 {
@@ -344,7 +344,7 @@ fn svg_hostile_documents() {
         "width='8' height='8'",
         &format!("<defs>{uses}</defs><use href='#u10'/>"),
     );
-    assert!(decode_bytes(&data).is_err());
+    assert!(decode_opened_bytes(&data).is_err());
 }
 
 #[test]
@@ -468,13 +468,13 @@ fn svg_loads_no_external_resources() {
             &format!("<xi:include href='{base}/red.xml'/>"),
         );
         // Refusing the whole document is as good.
-        if let Ok(got) = decode_bytes(&include) {
+        if let Ok(got) = decode_opened_bytes(&include) {
             assert!(got.pixels.iter().all(|&p| p == 0), "XInclude from {base}");
         }
         let mut entity =
             format!("<!DOCTYPE svg [<!ENTITY e SYSTEM '{base}/red.xml'>]>").into_bytes();
         entity.extend(svg(size, "&e;"));
-        if let Ok(got) = decode_bytes(&entity) {
+        if let Ok(got) = decode_opened_bytes(&entity) {
             assert!(got.pixels.iter().all(|&p| p == 0), "entity from {base}");
         }
     }
@@ -524,7 +524,7 @@ fn damaged_files_are_not_a_panic() {
         let (mut runs, mut decoded) = (0, 0);
         let mut run = |data: &[u8]| {
             runs += 1;
-            if let Ok(img) = decode_bytes(data) {
+            if let Ok(img) = decode_opened_bytes(data) {
                 decoded += 1;
                 assert_eq!(img.pixels.len(), img.width as usize * img.height as usize);
             }
@@ -611,7 +611,7 @@ fn threads_stay_bounded() {
         })
     };
     let thumb = |data: &[u8]| drop(decode_bytes_thumb(data, 4).unwrap());
-    let full = |data: &[u8]| drop(decode_bytes(data).unwrap());
+    let full = |data: &[u8]| drop(decode_opened_bytes(data).unwrap());
     for data in [AVIF_QUAD, JXL_QUAD] {
         if !installed(data) {
             continue;
@@ -663,10 +663,54 @@ fn common_formats_load_no_optional_library() {
     ];
     assert_eq!(decode(&png).pixels, [RED]);
     // Enough of a JPEG to reach its decoder.
-    assert!(decode_bytes(b"\xff\xd8\xff\xd9").is_err());
+    assert!(decode_opened_bytes(b"\xff\xd8\xff\xd9").is_err());
     assert_eq!(loaded(), [false; 4]);
     // And the check does notice them.
-    if installed(AVIF_QUAD) && decode_bytes(AVIF_QUAD).is_ok() {
+    if installed(AVIF_QUAD) && decode_opened_bytes(AVIF_QUAD).is_ok() {
         assert!(loaded()[2]);
     }
+}
+
+#[test]
+fn svg_is_rendered_only_when_asked_for() {
+    for data in [SVG_QUAD, SVGZ_QUAD] {
+        assert!(is_svg(data));
+        assert!(matches!(
+            decode_bytes(data),
+            Err(DecodeError::OnDemand(Format::Svg))
+        ));
+        assert!(matches!(
+            decode_bytes_thumb(data, 320),
+            Err(DecodeError::OnDemand(Format::Svg))
+        ));
+    }
+    assert!(!is_svg(GZ_TEXT) && !is_svg(JXL_QUAD) && !is_svg(b"<html/>"));
+
+    let dir = std::env::temp_dir().join(format!("rivvc-on-demand-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Longer than the part that is read to recognise it.
+    let mut long = SVG_QUAD.to_vec();
+    long.resize(1 << 20, b' ');
+    for (name, data, want) in [
+        ("plain", SVG_QUAD, true),
+        ("gzipped", SVGZ_QUAD, true),
+        ("long", &long, true),
+        ("other", GZ_TEXT, false),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, data).unwrap();
+        assert_eq!(is_svg_file(&path).unwrap(), want, "{name}");
+        if want {
+            assert!(matches!(decode_file(&path), Err(DecodeError::OnDemand(_))));
+        }
+    }
+    if installed(SVG_QUAD) {
+        let img = decode_opened_file(&dir.join("gzipped")).unwrap();
+        assert_eq!((img.width, img.height), (16, 8));
+    }
+    assert!(matches!(
+        is_svg_file(Path::new("/dev/zero")),
+        Err(DecodeError::NotRegularFile)
+    ));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

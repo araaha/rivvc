@@ -26,6 +26,7 @@ const URGENT_THREADS: usize = 2;
 
 type ReadFn = dyn Fn(&Path) -> Result<Vec<u8>, DecodeError> + Send + Sync;
 type ProbeFn = dyn Fn(&[u8]) -> Option<Probe> + Send + Sync;
+type OnDemandFn = dyn Fn(&[u8]) -> bool + Send + Sync;
 type DecodeFn = dyn Fn(&[u8]) -> Result<Image, DecodeError> + Send + Sync;
 
 /// How files are loaded, in steps, so that the size is known and room made
@@ -33,6 +34,8 @@ type DecodeFn = dyn Fn(&[u8]) -> Result<Image, DecodeError> + Send + Sync;
 struct Loader {
     read: Box<ReadFn>,
     probe: Box<ProbeFn>,
+    /// Such a file is decoded only once it is waited for, never ahead.
+    on_demand: Box<OnDemandFn>,
     decode: Box<DecodeFn>,
 }
 
@@ -67,7 +70,8 @@ pub fn open(args: &[OsString], adjacent: bool) -> Option<Opened> {
     for e in errors {
         errln!("rivvc: {e}");
     }
-    open_paths(paths, start, decode::decode_file)
+    // The first image is one the user has asked to see.
+    open_paths(paths, start, decode::decode_opened_file)
 }
 
 fn open_paths(
@@ -168,6 +172,7 @@ struct Loaded {
     index: usize,
     data: Vec<u8>,
     probe: Option<Probe>,
+    on_demand: bool,
 }
 
 enum Done {
@@ -256,10 +261,16 @@ impl Shared {
                 let read = guarded(|| {
                     let data = (self.loader.read)(&path)?;
                     let probe = (self.loader.probe)(&data);
-                    Ok((data, probe))
+                    let on_demand = (self.loader.on_demand)(&data);
+                    Ok((data, probe, on_demand))
                 });
                 self.send(match read {
-                    Ok((data, probe)) => Done::Read(Loaded { index, data, probe }),
+                    Ok((data, probe, on_demand)) => Done::Read(Loaded {
+                        index,
+                        data,
+                        probe,
+                        on_demand,
+                    }),
                     Err(e) => Done::Decoded {
                         index,
                         result: Err(e),
@@ -311,6 +322,8 @@ pub struct Browser {
     shrinking: HashSet<usize>,
     /// Those of `decoding` whose size is not known yet.
     reading: HashSet<usize>,
+    /// Files found to be decoded on demand only, so not read ahead again.
+    on_demand: HashSet<usize>,
     /// Those read but not admitted yet.
     read: Vec<Loaded>,
     shared: Arc<Shared>,
@@ -326,7 +339,9 @@ impl Browser {
         let loader = Loader {
             read: Box::new(decode::read_file),
             probe: Box::new(decode::probe),
-            decode: Box::new(decode::decode_bytes),
+            on_demand: Box::new(decode::is_svg),
+            // Which renders SVG: `admit` lets only a file waited for through.
+            decode: Box::new(decode::decode_opened_bytes),
         };
         Self::build(opened, loader, memory_limit, limit)
     }
@@ -363,6 +378,7 @@ impl Browser {
             decoding: HashSet::new(),
             shrinking: HashSet::new(),
             reading: HashSet::new(),
+            on_demand: HashSet::new(),
             read: Vec::new(),
             shared: Arc::new(Shared {
                 state: Mutex::default(),
@@ -645,13 +661,25 @@ impl Browser {
     /// still worth preloading and there is room. The one waited for is held
     /// back while it would go over the budget on top of other work.
     fn admit(&mut self, read: Loaded) {
-        let Loaded { index, data, probe } = read;
+        let Loaded {
+            index,
+            data,
+            probe,
+            on_demand,
+        } = read;
+        let waited = self.pending.is_some_and(|(target, _)| target == index);
+        if on_demand {
+            self.on_demand.insert(index);
+            if !waited {
+                self.decoding.remove(&index);
+                return;
+            }
+        }
         // Without a size the decoder fails before allocating any pixels, or
         // the format is not probed and only the file counts until it has been
         // decoded. The file stays in memory until then.
         let bytes = probe.map_or(0, reservation).saturating_add(data.len());
         self.sizes.insert(index, bytes);
-        let waited = self.pending.is_some_and(|(target, _)| target == index);
         let wanted = waited || (self.pending.is_none() && self.plan.contains(&index));
         let value = Value {
             pinned: self.current,
@@ -660,7 +688,12 @@ impl Browser {
         };
         if !wanted || !self.cache.reserve(index, bytes, value) {
             if waited {
-                self.read.push(Loaded { index, data, probe });
+                self.read.push(Loaded {
+                    index,
+                    data,
+                    probe,
+                    on_demand,
+                });
             } else {
                 self.decoding.remove(&index);
             }
@@ -818,7 +851,7 @@ impl Browser {
                     self.shrinking.insert(index);
                     queue.push_back(Job::Shrink { index, image });
                 }
-            } else {
+            } else if !self.on_demand.contains(&index) {
                 // A file never seen is read to learn its size.
                 if let Some(&bytes) = self.sizes.get(&index) {
                     let total = wanted_bytes.saturating_add(bytes);

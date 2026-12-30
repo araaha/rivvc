@@ -44,7 +44,7 @@ pub struct Animation {
 
 pub enum Opened {
     Animation(Animation),
-    /// Not an animation: the data, for `decode_bytes`.
+    /// Not an animation: the data, for `decode_opened_bytes`.
     Still(Vec<u8>),
 }
 

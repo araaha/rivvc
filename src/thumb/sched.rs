@@ -89,6 +89,9 @@ pub struct Batch {
     pub ready: Vec<(u64, Arc<Image>)>,
     /// Files that cannot be shown, and why.
     pub failed: Vec<(u64, String)>,
+    /// Files with no thumbnail because they are only rendered when opened
+    /// (SVG), to be shown as a placeholder. Not failures.
+    pub on_demand: Vec<u64>,
 }
 
 /// A view clamped to the list, and the order it implies: visible cells from the
@@ -216,6 +219,8 @@ struct Slot {
     busy: bool,
     /// Set if it failed, holding the key of the contents if they are known.
     failed: Option<Option<Stamp>>,
+    /// Set if it is only rendered when opened, to the key of its contents.
+    on_demand: Option<Stamp>,
     /// Its thumbnail has been made, so it is not loaded again only to fill the
     /// disk cache, even if writing to that failed.
     stored: bool,
@@ -380,6 +385,8 @@ enum Outcome {
     /// The disk cache has it already.
     Stored,
     Failed(String, Option<Stamp>),
+    /// Not to be decoded unasked: see [`DecodeError::OnDemand`].
+    OnDemand(Stamp),
     /// The file changed under us.
     Stale,
 }
@@ -489,7 +496,11 @@ impl State {
         }
         while let Some(i) = self.plan.at(self.next) {
             let slot = &self.items[i];
-            if slot.busy || slot.failed.is_some() || self.memory.contains_key(&slot.id) {
+            if slot.busy
+                || slot.failed.is_some()
+                || slot.on_demand.is_some()
+                || self.memory.contains_key(&slot.id)
+            {
                 self.next += 1;
                 continue;
             }
@@ -539,6 +550,7 @@ impl State {
         slot.busy = false;
         let rewind = self.plan.rank(i).0 == 0
             && slot.failed.is_none()
+            && slot.on_demand.is_none()
             && slot.stale <= STALE_RETRIES
             && !self.memory.contains_key(&slot.id);
         if rewind {
@@ -653,6 +665,8 @@ impl Shared {
                 }
                 if let Some(slot) = state.slot_of(job) {
                     (slot.stored, slot.stale) = (true, 0);
+                    // Offered after being opened.
+                    slot.on_demand = None;
                 }
                 // The key matches the contents even if the result is stale.
                 return new.then_some((img, stamp));
@@ -672,6 +686,13 @@ impl Shared {
                     slot.failed = Some(stamp);
                 }
                 state.batch.failed.push((job.id, why));
+                self.signal();
+            }
+            Outcome::OnDemand(stamp) if current => {
+                if let Some(slot) = state.slot_of(job) {
+                    slot.on_demand = Some(stamp);
+                }
+                state.batch.on_demand.push(job.id);
                 self.signal();
             }
             _ => {}
@@ -719,6 +740,7 @@ impl Shared {
         };
         match result {
             Ok(img) => Outcome::Thumb(Arc::new(img), stamp, true),
+            Err(DecodeError::OnDemand(_)) => Outcome::OnDemand(stamp),
             Err(e) => {
                 let why = e.to_string();
                 // Running out of memory says nothing about the file.
@@ -850,13 +872,13 @@ impl Scheduler {
                     ..*kept
                 },
                 kept => {
-                    let mut failed = None;
+                    let (mut failed, mut on_demand) = (None, None);
                     if let Some(kept) = kept {
                         moved.insert(item.id);
                         let made = state.memory.get(&item.id).map(|m| m.1);
                         let why = kept.failed.flatten();
                         // Only stat what has something to lose.
-                        if made.or(why).is_some() {
+                        if made.or(why).or(kept.on_demand).is_some() {
                             let now = Stamp::of(&path).ok();
                             if made.is_some() && made != now {
                                 state.forget(item.id);
@@ -864,6 +886,7 @@ impl Scheduler {
                             if why.is_some() && why == now {
                                 failed = kept.failed;
                             }
+                            on_demand = kept.on_demand.filter(|&s| now == Some(s));
                         }
                     }
                     // A new generation drops what is in flight for the old path.
@@ -874,6 +897,7 @@ impl Scheduler {
                         generation: state.generation,
                         busy: false,
                         failed,
+                        on_demand,
                         stored: false,
                         stale: 0,
                     }
@@ -900,6 +924,12 @@ impl Scheduler {
         batch
             .ready
             .retain(|r| !moved.contains(&r.0) || memory.contains_key(&r.0));
+        batch.on_demand.retain(|id| {
+            !moved.contains(id)
+                || index_of
+                    .get(id)
+                    .is_some_and(|&i| items[i].on_demand.is_some())
+        });
         batch.failed.retain(|f| {
             !moved.contains(&f.0)
                 || index_of
@@ -965,10 +995,12 @@ impl Scheduler {
         let slot = &mut state.items[i];
         slot.generation = generation;
         (slot.busy, slot.failed, slot.stored, slot.stale) = (false, None, false, 0);
+        slot.on_demand = None;
         state.forget(id);
         state.offers.retain(|o| o.0 != id);
         state.batch.ready.retain(|r| r.0 != id);
         state.batch.failed.retain(|f| f.0 != id);
+        state.batch.on_demand.retain(|&i| i != id);
         state.replan();
         drop(state);
         self.shared.work.notify_all();
@@ -987,6 +1019,15 @@ impl Scheduler {
             .index_of
             .get(&id)
             .is_some_and(|&i| state.items[i].failed.is_some())
+    }
+
+    /// Whether to draw the placeholder for a file only rendered when opened.
+    pub fn is_on_demand(&self, id: u64) -> bool {
+        let state = self.shared.lock();
+        state
+            .index_of
+            .get(&id)
+            .is_some_and(|&i| state.items[i].on_demand.is_some())
     }
 
     /// Nothing is running or left to do.
@@ -1035,6 +1076,7 @@ mod tests {
                 generation: 0,
                 busy: false,
                 failed: None,
+                on_demand: None,
                 stored: false,
                 stale: 0,
             })

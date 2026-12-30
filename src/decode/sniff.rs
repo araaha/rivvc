@@ -3,7 +3,7 @@ use std::fmt;
 use super::gzip;
 
 /// How far into a file the `<svg` tag may start.
-const SVG_SCAN: usize = 128 << 10;
+pub(super) const SVG_SCAN: usize = 128 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {

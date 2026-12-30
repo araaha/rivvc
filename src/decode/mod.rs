@@ -1,4 +1,9 @@
 //! Decoding of untrusted image files into premultiplied ARGB.
+//!
+//! A crafted SVG can take any amount of time and memory to render (see
+//! `svg.rs`), so only [`decode_opened_bytes`] and [`decode_opened_file`] render
+//! one, for a file the user has asked to see. All else that decodes by itself,
+//! ahead of time or for thumbnails, must use the other functions, which refuse.
 
 pub mod anim;
 mod avif;
@@ -16,7 +21,7 @@ mod webp;
 
 use std::alloc::{Layout, alloc_zeroed};
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -50,6 +55,8 @@ pub enum DecodeError {
     Unsupported(Format, &'static str),
     /// The library for this format is missing or unusable.
     Unavailable(Format, String),
+    /// Only rendered when the user opens the file; see the module documentation.
+    OnDemand(Format),
 }
 
 impl fmt::Display for DecodeError {
@@ -65,6 +72,7 @@ impl fmt::Display for DecodeError {
             Self::Unavailable(format, why) => {
                 write!(f, "{format} is not supported on this system: {why}")
             }
+            Self::OnDemand(format) => write!(f, "{format} images are only rendered when opened"),
         }
     }
 }
@@ -80,7 +88,35 @@ impl From<io::Error> for DecodeError {
     }
 }
 
-/// Reads and decodes a file. The format is detected from the content.
+/// Whether the content is SVG or SVGZ, which [`decode_bytes`] refuses.
+pub fn is_svg(data: &[u8]) -> bool {
+    sniff(data) == Some(Format::Svg)
+}
+
+/// [`is_svg`] for a file, reading only as much of its start as it takes.
+pub fn is_svg_file(path: &Path) -> Result<bool, DecodeError> {
+    let (file, _) = open_file(path)?;
+    let mut start = Vec::new();
+    file.take(sniff::SVG_SCAN as u64).read_to_end(&mut start)?;
+    Ok(is_svg(&start))
+}
+
+/// Reads and decodes a file the user has asked to see, SVG included.
+pub fn decode_opened_file(path: &Path) -> Result<Image, DecodeError> {
+    decode_opened_bytes(&read_file(path)?)
+}
+
+/// [`decode_bytes`] for an image the user has asked to see: also renders SVG.
+pub fn decode_opened_bytes(data: &[u8]) -> Result<Image, DecodeError> {
+    if is_svg(data) {
+        svg::decode(data)
+    } else {
+        decode_bytes(data)
+    }
+}
+
+/// Reads and decodes a file. The format is detected from the content. SVG is
+/// refused with [`DecodeError::OnDemand`].
 pub fn decode_file(path: &Path) -> Result<Image, DecodeError> {
     decode_bytes(&read_file(path)?)
 }
@@ -126,7 +162,8 @@ pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Decodes an image held in memory. AVIF and JPEG XL use threads: all cores
-/// for one image, and a part of them each when several are decoded at once.
+/// for one image, and a part of them each when several are decoded at once. SVG
+/// is refused with [`DecodeError::OnDemand`].
 pub fn decode_bytes(data: &[u8]) -> Result<Image, DecodeError> {
     decode_with(data, true)
 }
@@ -137,7 +174,7 @@ fn decode_with(data: &[u8], parallel: bool) -> Result<Image, DecodeError> {
         Format::Jpeg => jpeg::decode(data, None),
         Format::Gif => gif::decode(data),
         Format::Webp => webp::decode(data),
-        Format::Svg => svg::decode(data),
+        Format::Svg => Err(DecodeError::OnDemand(Format::Svg)),
         Format::Avif => avif::decode(data, parallel),
         Format::Jxl => jxl::decode(data, parallel),
     }
@@ -153,7 +190,8 @@ pub fn decode_bytes_thumb(data: &[u8], min_long_side: u32) -> Result<Image, Deco
     }
 }
 
-pub fn read_file(path: &Path) -> Result<Vec<u8>, DecodeError> {
+/// Opens a regular file.
+fn open_file(path: &Path) -> Result<(File, Metadata), DecodeError> {
     // O_NONBLOCK keeps open() from waiting for the other end of a FIFO.
     let file = OpenOptions::new()
         .read(true)
@@ -163,6 +201,11 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, DecodeError> {
     if !meta.is_file() {
         return Err(DecodeError::NotRegularFile);
     }
+    Ok((file, meta))
+}
+
+pub fn read_file(path: &Path) -> Result<Vec<u8>, DecodeError> {
+    let (file, meta) = open_file(path)?;
     if meta.len() > MAX_FILE_SIZE {
         return Err(DecodeError::TooLarge);
     }
