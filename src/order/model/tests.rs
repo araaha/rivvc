@@ -1,0 +1,524 @@
+use std::collections::{BTreeSet, HashSet};
+use std::hint::black_box;
+use std::time::Instant;
+
+use super::*;
+
+fn os(s: &str) -> OsString {
+    OsString::from(s)
+}
+
+/// A model of one-letter names.
+fn model(names: &str) -> Model {
+    Model::new(names.chars().map(|c| os(&c.to_string())))
+}
+
+fn text(m: &Model, ids: &[u64]) -> String {
+    ids.iter()
+        .map(|&i| m.name(i).unwrap().to_str().unwrap())
+        .collect()
+}
+
+fn shown(m: &Model) -> String {
+    text(m, m.ids())
+}
+
+fn full(m: &Model) -> String {
+    text(m, m.full_order())
+}
+
+fn under(m: &Model) -> String {
+    m.cursor_id().map_or_else(String::new, |i| text(m, &[i]))
+}
+
+fn mark(m: &mut Model, positions: &[usize]) {
+    for &p in positions {
+        m.set_mark(p, true);
+    }
+}
+
+#[test]
+fn cursor_and_marks() {
+    let mut m = model("abcd");
+    assert_eq!(m.cursor(), Some(0));
+    assert_eq!(m.set_cursor(99), Some(0..4));
+    assert_eq!(m.set_cursor(3), None);
+    assert_eq!(m.toggle_mark(), Some(3..4));
+    assert_eq!(m.set_mark(3, true), None);
+    assert_eq!(m.set_mark(1, true), Some(1..2));
+    assert_eq!(m.set_mark(9, true), None);
+    assert_eq!(m.mark_count(), 2);
+    assert_eq!(m.clear_marks(), Some(1..4));
+    assert_eq!(m.clear_marks(), None);
+    assert_eq!(m.undo(), None);
+}
+
+#[test]
+fn nudges_insert_and_clamp() {
+    let mut m = model("abcdefgh");
+    assert_eq!(m.nudge_left(1), None);
+    assert_eq!(m.nudge_right(2), Some(0..3));
+    assert_eq!((shown(&m), under(&m)), ("bcadefgh".into(), "a".into()));
+    assert_eq!(m.nudge_down(1, 3), Some(2..6));
+    assert_eq!(shown(&m), "bcdefagh");
+    m.nudge_up(1, 3);
+    assert_eq!(shown(&m), "bcadefgh");
+    m.nudge_down(usize::MAX, 3);
+    assert_eq!(shown(&m), "bcdefgha");
+    assert_eq!(m.nudge_down(1, 3), None);
+    m.nudge_up(9, 9);
+    assert_eq!((shown(&m), m.cursor()), ("abcdefgh".into(), Some(0)));
+}
+
+#[test]
+fn marked_entries_gather_at_the_cursor() {
+    let mut m = model("abcdefgh");
+    mark(&mut m, &[1, 4, 6]);
+    m.set_cursor(3);
+    // Unmarked before the cursor: a, c. Gathered and moved right by one.
+    m.nudge_right(1);
+    assert_eq!((shown(&m), under(&m)), ("acdbegfh".into(), "d".into()));
+    m.undo();
+    assert_eq!(shown(&m), "abcdefgh");
+    assert_eq!(m.undo(), None);
+    m.move_to(0);
+    assert_eq!(shown(&m), "begacdfh");
+    m.move_to_end();
+    assert_eq!(shown(&m), "acdfhbeg");
+    m.move_to(2);
+    assert_eq!(shown(&m), "acbegdfh");
+    m.move_to_start();
+    assert_eq!(shown(&m), "begacdfh");
+    assert_eq!(under(&m), "d");
+    assert!(m.is_marked(m.ids()[0]));
+}
+
+#[test]
+fn drags() {
+    let mut m = model("abcdef");
+    let id = |m: &Model, n: &str| m.id_of(OsStr::new(n)).unwrap();
+    assert_eq!(m.drag(id(&m, "b"), 1), None);
+    assert_eq!(m.drag(id(&m, "b"), 2), None);
+    assert_eq!(m.drag(id(&m, "b"), 4), Some(1..4));
+    assert_eq!(shown(&m), "acdbef");
+    mark(&mut m, &[0, 4]);
+    // An unmarked entry goes alone.
+    m.drag(id(&m, "f"), 0);
+    assert_eq!(shown(&m), "facdbe");
+    m.drag(id(&m, "e"), 3);
+    assert_eq!(shown(&m), "fcaedb");
+    m.drag(id(&m, "a"), 99);
+    assert_eq!(shown(&m), "fcdbae");
+    assert_eq!(under(&m), "a");
+}
+
+#[test]
+fn cut_and_paste() {
+    let mut m = model("abcdef");
+    m.set_cursor(1);
+    assert_eq!(m.cut(), Some(1..6));
+    assert_eq!((shown(&m), full(&m)), ("acdef".into(), "abcdef".into()));
+    assert_eq!(under(&m), "c");
+    assert_eq!(m.nudge_right(1), None);
+    assert_eq!(m.move_to_end(), None);
+    assert_eq!(m.drag(m.ids()[0], 3), None);
+    assert_eq!(m.redo(), None);
+    mark(&mut m, &[3, 4]);
+    m.cut();
+    assert_eq!(text(&m, m.cut_ids()), "bef");
+    assert_eq!(shown(&m), "acd");
+    m.set_cursor(2);
+    m.paste_before();
+    assert_eq!((shown(&m), under(&m)), ("acbefd".into(), "d".into()));
+    assert!(m.cut_ids().is_empty());
+    m.undo();
+    assert_eq!(shown(&m), "abcdef");
+    m.redo();
+    assert_eq!(shown(&m), "acbefd");
+    assert_eq!(m.paste_after(), None);
+}
+
+#[test]
+fn cutting_everything_is_recoverable() {
+    let mut m = model("abc");
+    mark(&mut m, &[0, 1, 2]);
+    assert_eq!(m.cut(), Some(0..3));
+    assert_eq!((m.len(), m.cursor(), m.cut()), (0, None, None));
+    assert_eq!(full(&m), "abc");
+    assert_eq!(m.cancel_cut(), Some(0..3));
+    assert_eq!((shown(&m), under(&m)), ("abc".into(), "a".into()));
+    assert_eq!(m.cancel_cut(), None);
+    m.cut();
+    m.paste_after();
+    assert_eq!((shown(&m), m.cursor()), ("abc".into(), Some(0)));
+    // Putting everything back in place is no undo step.
+    assert_eq!(m.undo(), None);
+    m.clear_marks();
+    m.set_cursor(2);
+    m.cut();
+    assert_eq!(under(&m), "b");
+    assert_eq!(m.undo(), Some(2..3));
+    assert_eq!((shown(&m), under(&m)), ("abc".into(), "b".into()));
+}
+
+#[test]
+fn adds_and_removes() {
+    let mut m = model("bdf");
+    assert_eq!(m.add(os("d")), None);
+    m.add(os("a"));
+    m.add(os("e"));
+    assert_eq!((shown(&m), under(&m)), ("abdef".into(), "b".into()));
+    assert!(m.is_natural());
+    assert_eq!(m.undo(), None);
+    m.set_cursor(4);
+    m.nudge_left(4);
+    assert!(!m.is_natural());
+    m.add(os("c"));
+    assert_eq!(shown(&m), "fabdec");
+    assert_eq!(m.remove(OsStr::new("zz")), None);
+    assert_eq!(m.remove(OsStr::new("f")), Some(0..6));
+    assert_eq!(under(&m), "a");
+    assert!(!m.is_natural());
+    m.remove(OsStr::new("c"));
+    assert!(m.is_natural());
+    m.set_cursor(3);
+    m.remove(OsStr::new("e"));
+    assert_eq!(under(&m), "d");
+    for n in ["a", "b", "d"] {
+        m.remove(OsStr::new(n));
+    }
+    assert_eq!((m.len(), m.cursor()), (0, None));
+    assert_eq!(m.add(os("x")), Some(0..1));
+    assert_eq!(under(&m), "x");
+}
+
+#[test]
+fn renames() {
+    let mut m = model("abcd");
+    m.set_cursor(1);
+    m.toggle_mark();
+    let b = m.cursor_id().unwrap();
+    assert_eq!(m.rename(OsStr::new("b"), OsStr::new("z")), Some(1..2));
+    assert_eq!((shown(&m), m.cursor_id()), ("azcd".into(), Some(b)));
+    assert!(m.is_marked(b) && !m.is_natural());
+    // A swap is atomic.
+    let a = m.id_of(OsStr::new("a")).unwrap();
+    m.apply_renames(&[(os("a"), os("z")), (os("z"), os("a"))]);
+    assert_eq!(shown(&m), "zacd");
+    assert_eq!(m.id_of(OsStr::new("z")), Some(a));
+    assert_eq!(m.cursor_id(), Some(b));
+    // Over an existing name.
+    m.rename(OsStr::new("d"), OsStr::new("a"));
+    assert_eq!((shown(&m), under(&m)), ("zca".into(), "a".into()));
+    assert_eq!(m.mark_count(), 0);
+    // From an unknown name.
+    assert_eq!(m.rename(OsStr::new("q"), OsStr::new("c")), None);
+    m.rename(OsStr::new("q"), OsStr::new("e"));
+    assert_eq!(shown(&m), "zcae");
+}
+
+#[test]
+fn external_changes_reach_the_cut() {
+    let mut m = model("abcde");
+    mark(&mut m, &[1, 2]);
+    m.cut();
+    m.rename(OsStr::new("b"), OsStr::new("x"));
+    m.remove(OsStr::new("c"));
+    m.add(os("f"));
+    assert_eq!(text(&m, m.cut_ids()), "x");
+    assert_eq!(full(&m), "axdef");
+    m.rename(OsStr::new("e"), OsStr::new("x"));
+    assert!(m.cut_ids().is_empty());
+    assert_eq!(shown(&m), "adxf");
+}
+
+#[test]
+fn undo_survives_external_changes() {
+    let mut m = model("acdf");
+    m.move_to_end();
+    assert_eq!(shown(&m), "cdfa");
+    m.add(os("e"));
+    m.remove(OsStr::new("c"));
+    m.undo();
+    // The restored rest is in natural order.
+    assert_eq!(shown(&m), "adef");
+    m.redo();
+    assert_eq!(shown(&m), "dfae");
+
+    let mut m = model("cab");
+    m.set_cursor(2);
+    m.move_to_start();
+    assert_eq!(shown(&m), "bca");
+    m.add(os("z"));
+    m.undo();
+    // Else after the current predecessor.
+    assert_eq!(shown(&m), "cazb");
+
+    // A step left with nothing to do is skipped.
+    let mut m = model("abc");
+    m.move_to_end();
+    m.set_cursor(0);
+    m.nudge_right(1);
+    m.remove(OsStr::new("b"));
+    assert_eq!(shown(&m), "ca");
+    m.undo();
+    assert_eq!(shown(&m), "ac");
+    assert_eq!(m.undo(), None);
+}
+
+#[test]
+fn history_is_bounded() {
+    let mut m = model("ab");
+    for _ in 0..HISTORY {
+        m.nudge_right(1);
+        m.nudge_left(1);
+    }
+    let mut steps = 0;
+    while m.undo().is_some() {
+        steps += 1;
+    }
+    assert_eq!(steps, HISTORY);
+}
+
+#[test]
+fn any_bytes_in_names() {
+    use std::os::unix::ffi::OsStringExt;
+    let odd = OsString::from_vec(b"\xff\n".to_vec());
+    let m = Model::new([odd.clone(), os("a"), odd.clone()]);
+    assert_eq!(m.len(), 2);
+    assert_eq!(m.id_of(&odd), Some(0));
+    assert!(!m.is_natural());
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n.max(1) as u64) as usize
+    }
+}
+
+/// What must hold after any operation; `names` and `marked` are tracked
+/// independently of the model.
+fn check(m: &Model, names: &HashSet<OsString>, marked: &BTreeSet<u64>) {
+    let all: HashSet<u64> = m.full_order().iter().copied().collect();
+    assert_eq!(all.len(), m.full_order().len());
+    let got: HashSet<OsString> = all.iter().map(|&i| m.name(i).unwrap().into()).collect();
+    assert_eq!(&got, names);
+    assert_eq!(m.by_name.len(), names.len());
+    assert!(all.iter().all(|&i| m.id_of(m.name(i).unwrap()) == Some(i)));
+    let cut: HashSet<u64> = m.cut_ids().iter().copied().collect();
+    assert_eq!(cut.len(), m.cut_ids().len());
+    assert!(cut.is_subset(&all));
+    let mut rest = m.full_order().to_vec();
+    rest.retain(|i| !cut.contains(i));
+    assert_eq!(rest, m.ids());
+    match m.cursor() {
+        Some(c) => assert_eq!(m.ids().get(c).copied(), m.cursor_id()),
+        None => assert!(m.is_empty() && m.cursor_id().is_none()),
+    }
+    let got: BTreeSet<u64> = all.iter().copied().filter(|&i| m.is_marked(i)).collect();
+    assert_eq!(&got, marked);
+    assert_eq!(m.mark_count(), marked.len());
+    assert_eq!(m.is_natural(), m.sorted(m.full_order()));
+    assert!(m.undo.len() + m.redo.len() <= HISTORY);
+}
+
+#[test]
+fn random_operations() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for round in 0..150 {
+        let start: Vec<OsString> = (0..rng.below(20)).map(|i| os(&i.to_string())).collect();
+        let mut names: HashSet<OsString> = start.iter().cloned().collect();
+        let mut marked = BTreeSet::new();
+        let mut m = Model::new(start);
+        for step in 0..600 {
+            let before = (m.full_order().to_vec(), m.ids().to_vec(), m.cursor_id());
+            let pending = !m.cut_ids().is_empty();
+            let op = rng.below(21);
+            let pos = rng.below(m.len() + 3);
+            let pick = |rng: &mut Rng, m: &Model| {
+                let n = m.full_order().len();
+                (n > 0).then(|| m.name(m.full_order()[rng.below(n)]).unwrap().to_os_string())
+            };
+            let fresh = os(&rng.below(40).to_string());
+            let changed = match op {
+                0 => m.set_cursor(pos),
+                1 | 2 => {
+                    if let Some(&id) = m.ids().get(pos) {
+                        let on = !m.is_marked(id);
+                        if on {
+                            marked.insert(id);
+                        } else {
+                            marked.remove(&id);
+                        }
+                        m.set_mark(pos, on)
+                    } else {
+                        None
+                    }
+                }
+                3 if rng.below(3) == 0 => {
+                    marked.clear();
+                    m.clear_marks()
+                }
+                3 => m.nudge_left(rng.below(4)),
+                4 => m.nudge_right(rng.below(4)),
+                5 => m.nudge_up(rng.below(3), rng.below(6)),
+                6 => m.nudge_down(rng.below(3), rng.below(6)),
+                7 => m.move_to(pos),
+                8 => m.move_to_end(),
+                9 => match m.ids().get(rng.below(m.len())) {
+                    Some(&id) => m.drag(id, pos),
+                    None => None,
+                },
+                10 => m.cut(),
+                11 => m.paste_before(),
+                12 => m.paste_after(),
+                13 => m.cancel_cut(),
+                14 => m.undo(),
+                15 => m.redo(),
+                16 => {
+                    names.insert(fresh.clone());
+                    m.add(fresh)
+                }
+                17 => match pick(&mut rng, &m) {
+                    Some(name) => {
+                        names.remove(&name);
+                        marked.remove(&m.id_of(&name).unwrap());
+                        m.remove(&name)
+                    }
+                    None => None,
+                },
+                18 | 19 => {
+                    let old = pick(&mut rng, &m).unwrap_or_else(|| os("none"));
+                    if old != fresh {
+                        if let Some(id) = m.id_of(&fresh)
+                            && m.id_of(&old).is_some()
+                        {
+                            marked.remove(&id);
+                        }
+                        names.remove(&old);
+                        names.insert(fresh.clone());
+                    } else {
+                        names.insert(fresh.clone());
+                    }
+                    m.rename(&old, &fresh)
+                }
+                _ => {
+                    // Rotate some names at once.
+                    let k = rng.below(5);
+                    let mut set: Vec<OsString> =
+                        (0..k).filter_map(|_| pick(&mut rng, &m)).collect();
+                    set.sort();
+                    set.dedup();
+                    let renames: Vec<_> = (0..set.len())
+                        .map(|i| (set[i].clone(), set[(i + 1) % set.len()].clone()))
+                        .collect();
+                    m.apply_renames(&renames)
+                }
+            };
+            check(&m, &names, &marked);
+            let context = format!("round {round} step {step} op {op}");
+            if changed.is_none() && op != 1 && op != 2 && !pending {
+                assert_eq!(m.full_order(), before.0, "{context}");
+                assert_eq!(m.ids(), before.1, "{context}");
+                assert_eq!(m.cursor_id(), before.2, "{context}");
+            }
+            if let Some(range) = &changed {
+                // Everything outside the range is as it was.
+                for i in (0..m.len().max(before.1.len())).filter(|i| !range.contains(i)) {
+                    assert_eq!(m.ids().get(i), before.1.get(i), "{context}");
+                }
+            }
+            if (3..=9).contains(&op) || op == 14 || op == 15 {
+                // The cursor stays on its image when only the order changes.
+                if before.2.is_some() {
+                    assert_eq!(m.cursor_id(), before.2, "{context}");
+                }
+            }
+            let reorder = (3..=9).contains(&op) || op == 11 || op == 12;
+            if reorder && m.full_order() != before.0 {
+                assert!(op >= 11 || !pending, "{context}");
+                let after = m.full_order().to_vec();
+                m.undo();
+                assert_eq!(m.full_order(), before.0, "{context}");
+                m.redo();
+                assert_eq!(m.full_order(), after, "{context}");
+                check(&m, &names, &marked);
+            }
+        }
+    }
+}
+
+/// `cargo test --release model::tests::timing -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn timing() {
+    const N: usize = 10_000;
+    let names = || (0..N).map(|i| os(&format!("IMG_{i}.jpg")));
+    let time = |label: &str, m: &mut Model, f: &dyn Fn(&mut Model)| {
+        let start = Instant::now();
+        f(m);
+        println!("{label:28} {:>9.1?}", start.elapsed());
+    };
+    let start = Instant::now();
+    let mut m = black_box(Model::new(names()));
+    println!("{:28} {:>9.1?}", "new", start.elapsed());
+    time("is_natural", &mut m, &|m| {
+        black_box(m.is_natural());
+    });
+    m.set_cursor(N / 2);
+    time("nudge one", &mut m, &|m| {
+        m.nudge_right(1);
+    });
+    for p in (0..N).step_by(2) {
+        m.set_mark(p, true);
+    }
+    time("gather 5000 and move", &mut m, &|m| {
+        m.move_to_start();
+    });
+    time("undo", &mut m, &|m| {
+        m.undo();
+    });
+    time("redo", &mut m, &|m| {
+        m.redo();
+    });
+    time("drag 5000", &mut m, &|m| {
+        m.drag(m.ids()[0], N);
+    });
+    time("cut 5000", &mut m, &|m| {
+        m.cut();
+    });
+    time("paste 5000", &mut m, &|m| {
+        m.paste_after();
+    });
+    time("clear marks", &mut m, &|m| {
+        m.clear_marks();
+    });
+    time("add (unnatural)", &mut m, &|m| {
+        m.add(os("new.jpg"));
+    });
+    time("remove", &mut m, &|m| {
+        m.remove(OsStr::new("IMG_5.jpg"));
+    });
+    time("undo after add/remove", &mut m, &|m| {
+        m.undo();
+    });
+    let renames: Vec<_> = names()
+        .enumerate()
+        .map(|(i, n)| (n, os(&format!("{i:05}.jpg"))))
+        .collect();
+    time("apply 10000 renames", &mut m, &|m| {
+        m.apply_renames(&renames);
+    });
+    let mut m = Model::new(names());
+    time("add (natural, first)", &mut m, &|m| {
+        m.add(os("IMG_5000b.jpg"));
+    });
+    time("add (natural)", &mut m, &|m| {
+        m.add(os("IMG_7000b.jpg"));
+    });
+}
