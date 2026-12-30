@@ -12,8 +12,10 @@ const PARAM_COLORSPACE: c_int = 8;
 const PARAM_SCANLIMIT: c_int = 13;
 const PARAM_LOSSLESS: c_int = 15;
 const PARAM_MAXPIXELS: c_int = 24;
+const PF_GRAY: c_int = 6;
 const PF_BGRA: c_int = 8;
 const PF_CMYK: c_int = 11;
+const CS_GRAY: c_int = 2;
 const CS_CMYK: c_int = 3;
 const CS_YCCK: c_int = 4;
 const ERR_WARNING: c_int = 0;
@@ -143,9 +145,17 @@ pub(super) fn decode(data: &[u8], min_long_side: Option<u32>) -> Result<Image, D
             len = width as usize * height as usize;
         }
     }
+    // Lossless images get no colour conversion, so gray ones are expanded here.
+    let gray = lossless != 0 && colorspace == CS_GRAY;
     let mut pixels = zeroed(len)?;
-    // Still there afterwards if decoding stopped before the last row.
-    pixels[len - 1] = UNWRITTEN;
+    // Still there afterwards if decoding stopped before the last row. Gray
+    // output is one byte a pixel, at the start of the buffer.
+    let last_row = if gray {
+        (len - width as usize) / 4..len.div_ceil(4)
+    } else {
+        len - 1..len
+    };
+    pixels[last_row.clone()].fill(UNWRITTEN);
     // SAFETY: the destination holds width * height 4-byte pixels, the size that
     // was just read from this same input, and pitch 0 means tightly packed.
     let status = unsafe {
@@ -155,13 +165,20 @@ pub(super) fn decode(data: &[u8], min_long_side: Option<u32>) -> Result<Image, D
             data.len(),
             pixels.as_mut_ptr().cast(),
             0,
-            if cmyk { PF_CMYK } else { PF_BGRA },
+            match (cmyk, gray) {
+                (true, _) => PF_CMYK,
+                (_, true) => PF_GRAY,
+                _ => PF_BGRA,
+            },
         )
     };
     handle.check(status)?;
     // A fatal error after a warning is still reported as a warning.
-    if status != 0 && pixels[len - 1] == UNWRITTEN {
+    if status != 0 && pixels[last_row].iter().all(|&p| p == UNWRITTEN) {
         return Err(handle.error());
+    }
+    if gray {
+        gray_to_argb(&mut pixels);
     }
     if cmyk {
         cmyk_to_argb(&mut pixels, exif::has_adobe_marker(data));
@@ -174,6 +191,15 @@ pub(super) fn decode(data: &[u8], min_long_side: Option<u32>) -> Result<Image, D
     };
     // Thumbnail workers must not compete with rendering for its threads.
     exif::orient(image, exif::orientation(data), min_long_side.is_none())
+}
+
+/// Expands the gray bytes at the start of the buffer to opaque pixels, from
+/// the end so that none is overwritten before it is read.
+fn gray_to_argb(pixels: &mut [u32]) {
+    for i in (0..pixels.len()).rev() {
+        let value = pixels[i / 4].to_ne_bytes()[i % 4];
+        pixels[i] = 0xff00_0000 | (u32::from(value) * 0x01_0101);
+    }
 }
 
 /// Naive CMYK conversion. Adobe applications store the values inverted.
