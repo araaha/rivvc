@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A fresh folder, with room beside the watched one for moving files away.
@@ -537,6 +538,122 @@ fn overflow_lists_again() {
     assert_eq!(batch(&mut w), want);
     t.mv("c", "a");
     assert_eq!(batch(&mut w), renamed(&[("c", "a")]));
+}
+
+/// An overflow that only the drain after stat'ing sees must not be flushed.
+#[test]
+fn overflow_while_stating_lists_again() {
+    let t = Tmp::new();
+    t.write("a", "1");
+    let mut w = t.watch();
+    // Stand in for the inotify queue: one datagram per read, so that the
+    // overflow is left for the second drain.
+    let (queue, kernel) = UnixDatagram::pair().unwrap();
+    queue.set_nonblocking(true).unwrap();
+    w.inotify = File::from(OwnedFd::from(queue));
+    let record = |mask: u32| [u32::MAX, mask, 0, 0].map(u32::to_ne_bytes).concat();
+    for _ in 0..MAX_READS {
+        kernel.send(&record(0)).unwrap();
+    }
+    kernel.send(&record(libc::IN_Q_OVERFLOW)).unwrap();
+    // Its event is lost.
+    t.write("b", "2");
+    w.immediate = true;
+    let want = Changes {
+        rescan: true,
+        ..added(&["b"])
+    };
+    assert_eq!(w.read().unwrap(), Some(want));
+}
+
+/// A file without a name yet, as `linkat` publishes them.
+fn unnamed(t: &Tmp, data: &str) -> File {
+    use std::io::Write;
+    let mut f = File::options()
+        .write(true)
+        .custom_flags(libc::O_TMPFILE)
+        .open(t.dir())
+        .unwrap();
+    f.write_all(data.as_bytes()).unwrap();
+    f
+}
+
+fn link_unnamed(f: &File, to: &Path) {
+    let from = CString::new(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap();
+    let to = CString::new(to.as_os_str().as_bytes()).unwrap();
+    // SAFETY: two NUL-terminated paths.
+    let r = unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    };
+    check(r).unwrap();
+}
+
+#[test]
+fn linked_in_files_are_reported() {
+    let t = Tmp::new();
+    let mut w = t.watch();
+    // No close-write follows, whether closed before the event is read...
+    link_unnamed(&unnamed(&t, "1"), &t.path("a"));
+    assert_eq!(batch(&mut w), added(&["a"]));
+    link_unnamed(&unnamed(&t, ""), &t.path("empty"));
+    assert_eq!(batch(&mut w), added(&["empty"]));
+    // ...or after. Meanwhile it counts as being written.
+    let f = unnamed(&t, "2");
+    link_unnamed(&f, &t.path("b"));
+    let end = Instant::now() + Duration::from_millis(1600);
+    let mut wakeups = 0;
+    while readable(w.fd(), end.saturating_duration_since(Instant::now())) {
+        assert_eq!(w.read().unwrap(), None);
+        wakeups += 1;
+    }
+    assert!(wakeups <= 8, "busy: {wakeups}");
+    drop(f);
+    assert_eq!(batch(&mut w), added(&["b"]));
+    // Nothing left to wait for.
+    assert!(!readable(w.fd(), SETTLE * 2));
+}
+
+#[test]
+fn safe_save_by_link_is_a_modification() {
+    let t = Tmp::new();
+    t.write("a", "1");
+    let mut w = t.watch();
+    t.write(".tmp", "22");
+    t.rm("a");
+    fs::hard_link(t.path(".tmp"), t.path("a")).unwrap();
+    t.rm(".tmp");
+    assert_eq!(batch(&mut w), modified(&["a"]));
+    quiet(&mut w);
+}
+
+#[test]
+fn settling() {
+    let ms = Duration::from_millis(1);
+    assert!(!settled(Some(true), 1, STABLE * 100));
+    assert!(settled(Some(false), 1, Duration::ZERO));
+    assert!(!settled(Some(false), 0, SETTLE - ms));
+    assert!(settled(Some(false), 0, SETTLE));
+    assert!(!settled(None, 1, STABLE - ms));
+    assert!(settled(None, 1, STABLE));
+}
+
+#[test]
+fn hidden_known_names_are_ignored() {
+    let t = Tmp::new();
+    t.write("a", "1");
+    t.write(".h", "1");
+    let mut w = Watcher::new(&t.dir(), names(&["a", ".h", ".none"])).unwrap();
+    quiet(&mut w);
+    t.write("b", "2");
+    assert_eq!(batch(&mut w), added(&["b"]));
+    t.mv(".h", "c");
+    assert_eq!(batch(&mut w), added(&["c"]));
 }
 
 #[test]

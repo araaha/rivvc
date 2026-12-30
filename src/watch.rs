@@ -10,12 +10,18 @@
 //! difference between the two, so renames through temporary names come out as
 //! plain renames.
 //!
-//! Limitations: a file is reported when its writer closes it, so one created
-//! without ever being opened for writing is missed (except symlinks and hard
-//! links). A hard link to a file the caller never heard of is also missed if
-//! its source is removed before the link's creation is read. Writes through
-//! another name of a file (symlink target, hard link outside the folder) and
-//! renames of the folder's parents are not seen.
+//! A new file is reported when its writer closes it. Some get their name
+//! without a close following (`linkat`), so while a created file is unready it
+//! is checked again every half second: it is ready once nobody has it open for
+//! writing, which a momentary read lease tells. Where leases
+//! are not available (files of other users, some network and FUSE
+//! filesystems), it must instead stay unchanged for 10 seconds; a writer
+//! stalled that long is reported early, then as modified.
+//!
+//! Limitations: without leases, a file replacing a known one by `linkat` may
+//! be reported as removed and later as added. Writes through another name of a
+//! file (symlink target, hard link outside the folder) and renames of the
+//! folder's parents are not seen.
 
 use crate::files::natural_cmp;
 use std::collections::{HashMap, HashSet};
@@ -24,7 +30,7 @@ use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -35,6 +41,13 @@ const UNPAIRED: Duration = Duration::from_millis(100);
 /// Longest a change is held back, and the silence required while a known file
 /// is parked at a hidden name.
 const MAX_LATENCY: Duration = Duration::from_millis(500);
+/// Interval between checks of unready files, and how long an empty one without
+/// writers must stay unchanged.
+const SETTLE: Duration = Duration::from_millis(500);
+/// How long a file must stay unchanged if its writers cannot be told.
+const STABLE: Duration = Duration::from_secs(10);
+/// `fcntl` command choosing the signal for a broken lease; `libc` lacks it.
+const F_SETSIG: libc::c_int = 10;
 /// Reads of the inotify queue per call, so that a busy folder cannot keep the
 /// caller inside [`Watcher::read`].
 const MAX_READS: usize = 64;
@@ -183,6 +196,8 @@ struct Entry {
     unready: bool,
     /// Must be stat'ed before the next batch.
     stale: bool,
+    /// When `meta` was last seen to change.
+    changed: Option<Instant>,
 }
 
 impl Entry {
@@ -192,6 +207,7 @@ impl Entry {
             meta: None,
             unready,
             stale: true,
+            changed: None,
         }
     }
 }
@@ -244,6 +260,39 @@ fn list(dir: &Path) -> io::Result<Vec<FileEntry>> {
     Ok(out)
 }
 
+/// Whether someone has the file open for writing; `None` if that cannot be
+/// told. A read lease is refused while there is a writer. It is given up at
+/// once; a writer arriving in between waits for that, and the signal telling
+/// us so is one that is ignored by default (the usual `SIGIO` kills).
+fn writers(path: &Path) -> Option<bool> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is open and these commands take integers.
+    check(unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) }).ok()?;
+    // SAFETY: as above.
+    match check(unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) }) {
+        // Closing the file releases the lease.
+        Ok(_) => Some(false),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// Whether a created file, unchanged for `age`, is complete.
+fn settled(writers: Option<bool>, size: u64, age: Duration) -> bool {
+    match writers {
+        Some(true) => false,
+        // A file just created may be empty because its writer is not yet
+        // counted as one.
+        Some(false) => size > 0 || age >= SETTLE,
+        None => age >= STABLE,
+    }
+}
+
 fn check(ret: libc::c_int) -> io::Result<libc::c_int> {
     if ret < 0 {
         Err(io::Error::last_os_error())
@@ -288,7 +337,12 @@ pub struct Watcher {
 
 impl Watcher {
     /// Watches `dir`. `known` are the names the caller has listed; how the
-    /// folder differs from them by now is the first batch.
+    /// folder differs from them by now is the first batch. Hidden names in
+    /// `known` are ignored and changes to such files are never reported, so a
+    /// caller showing a hidden file has to look after it itself.
+    ///
+    /// Stats every file of the folder before returning: call it after the
+    /// first image is shown, possibly on a worker thread.
     pub fn new(dir: &Path, known: impl IntoIterator<Item = OsString>) -> io::Result<Watcher> {
         let path = CString::new(dir.as_os_str().as_bytes())?;
         // SAFETY: plain system calls without pointer arguments.
@@ -345,7 +399,11 @@ impl Watcher {
             dead: false,
         };
         let (listing, written) = w.snapshot()?;
-        w.known = known.into_iter().map(|n| (n, Meta::UNKNOWN)).collect();
+        w.known = known
+            .into_iter()
+            .filter(|n| !hidden(n))
+            .map(|n| (n, Meta::UNKNOWN))
+            .collect();
         for e in listing {
             let mut entry = Entry::new(false);
             entry.meta = Some(e.meta);
@@ -379,12 +437,27 @@ impl Watcher {
     }
 
     /// Takes in pending events and returns the changes once they have settled.
+    ///
+    /// Never waits for events, but stats the files they touched, and lists the
+    /// whole folder (see [`Watcher::rescan`]) if events were lost.
     pub fn read(&mut self) -> io::Result<Option<Changes>> {
         // Clears an expiration; there may be none.
         let _ = self.timer.read(&mut [0; 8]);
         self.drain()?;
         if self.dead {
             return Ok(None);
+        }
+        // Without events, an unready file may still have become ready.
+        let unready = self.unready();
+        if self.since.is_none() && unready > 0 {
+            self.refresh();
+            if self.unready() < unready {
+                let now = Instant::now();
+                self.since = Some((now, now));
+                self.immediate = true;
+            } else {
+                self.arm(SETTLE)?;
+            }
         }
         let Some((first, last)) = self.since else {
             return Ok(None);
@@ -403,13 +476,7 @@ impl Watcher {
             return Ok(None);
         }
         if self.overflow && !self.gone {
-            return match self.rescan() {
-                Ok(changes) => Ok(Some(changes)),
-                Err(e) => {
-                    self.arm(MAX_LATENCY)?;
-                    Err(e)
-                }
-            };
+            return self.recover();
         }
 
         // Events that arrive while stat'ing make the results doubtful.
@@ -421,18 +488,48 @@ impl Watcher {
             }
             self.refresh();
         }
+        // The second drain may have found that events were lost.
+        if self.overflow && !self.gone {
+            return self.recover();
+        }
         let mut changes = self.flush();
         changes.rescan = self.overflow;
         changes.gone = self.gone;
         self.overflow = false;
         self.dead = self.gone;
-        self.disarm()?;
+        if self.unready() > 0 && !self.dead {
+            self.arm(SETTLE)?;
+        } else {
+            self.disarm()?;
+        }
         Ok((!changes.is_empty()).then_some(changes))
+    }
+
+    /// Makes up for lost events, to be retried later on failure.
+    fn recover(&mut self) -> io::Result<Option<Changes>> {
+        match self.rescan() {
+            Ok(changes) => Ok(Some(changes)),
+            Err(e) => {
+                self.arm(MAX_LATENCY)?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Number of visible files waiting to become ready.
+    fn unready(&self) -> usize {
+        self.model
+            .iter()
+            .filter(|(name, e)| e.unready && !hidden(name))
+            .count()
     }
 
     /// Lists the folder again and returns how it differs from what the caller
     /// knows, discarding pending events. If the folder is no longer there,
     /// the result has `gone` set.
+    ///
+    /// Stats every file of the folder before returning: call it after the
+    /// first image is shown, possibly on a worker thread.
     pub fn rescan(&mut self) -> io::Result<Changes> {
         let mut changes = Changes {
             rescan: true,
@@ -628,17 +725,28 @@ impl Watcher {
             }
         }
         let mut unready = Vec::new();
+        let now = Instant::now();
         for (name, entry) in &mut self.model {
             if !entry.stale && !entry.unready {
                 continue;
             }
+            let path = self.dir.join(name);
             // On error the file has moved on; an event will tell where.
-            let Ok(found) = probe(&self.dir.join(name)) else {
+            let Ok(found) = probe(&path) else {
                 continue;
             };
             entry.stale = false;
-            entry.unready &= !found.as_ref().is_some_and(|p| p.link);
-            entry.meta = found.map(|p| p.meta);
+            // Nothing to wait for if it is a link or not a file at all.
+            entry.unready &= found.as_ref().is_some_and(|p| !p.link);
+            let meta = found.map(|p| p.meta);
+            if entry.meta != meta {
+                entry.changed = None;
+            }
+            entry.meta = meta;
+            let age = now - *entry.changed.get_or_insert(now);
+            if let Some(m) = meta.filter(|_| entry.unready) {
+                entry.unready = !settled(writers(&path), m.size, age);
+            }
             if entry.unready {
                 unready.push(name.clone());
             }
