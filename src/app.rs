@@ -1,0 +1,901 @@
+//! The window: protocol state, drawing and the event loop.
+
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::thread::JoinHandle;
+
+use rivvc::decode::Image;
+use rivvc::render::{self, CpuRenderer, Renderer};
+
+use crate::trace::{self, trace};
+use crate::wl::conn::{Conn, Event};
+use crate::wl::shm::Mapping;
+use crate::wl::wire::{Args, Header, Malformed};
+use crate::wl::{DISPLAY, Interface, event, request};
+use crate::xkb;
+
+const BACKGROUND: u32 = 0xff24_2424;
+/// Logical window size when the compositor leaves it to us.
+const DEFAULT_SIZE: (u32, u32) = (960, 640);
+/// Largest buffer side in pixels.
+const MAX_SIDE: u32 = 16384;
+const MAX_SCALE: u32 = 16;
+/// Buffers of the current size; if all are held we wait for a release.
+const MAX_BUFFERS: usize = 3;
+const MAX_KEYMAP_SIZE: u32 = 16 << 20;
+const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+const SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+const DECORATION_SERVER_SIDE: u32 = 2;
+const STATE_MAXIMIZED: u32 = 1;
+const STATE_FULLSCREEN: u32 = 2;
+
+/// What the decoding thread produces.
+pub struct Picture {
+    pub title: String,
+    pub image: Image,
+}
+
+/// `None` if nothing could be decoded; the thread has said why.
+pub type Decoder = JoinHandle<Option<Picture>>;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The connection is gone.
+    Disconnected,
+    /// `wl_display.error`.
+    Protocol {
+        interface: &'static str,
+        object: u32,
+        code: u32,
+        message: String,
+    },
+    Io(&'static str, io::Error),
+    Other(String),
+    /// Already reported by the decoding thread.
+    NoImage,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disconnected => f.write_str("the compositor closed the connection"),
+            Self::Protocol {
+                interface,
+                object,
+                code,
+                message,
+            } => write!(
+                f,
+                "Wayland protocol error: object {interface}@{object}, code {code}: {message}"
+            ),
+            Self::Io(what, e) => write!(f, "{what}: {e}"),
+            Self::Other(message) => f.write_str(message),
+            Self::NoImage => f.write_str("no image could be decoded"),
+        }
+    }
+}
+
+impl From<Malformed> for Error {
+    fn from(e: Malformed) -> Self {
+        Self::Other(e.to_string())
+    }
+}
+
+struct Object {
+    interface: Interface,
+    /// Destroyed by us; events still in flight are ignored.
+    dead: bool,
+}
+
+/// Object ids. An id is reused only after `wl_display.delete_id`.
+struct Objects {
+    slots: Vec<Option<Object>>,
+    free: Vec<u32>,
+}
+
+impl Objects {
+    fn new() -> Self {
+        let display = Object {
+            interface: Interface::Display,
+            dead: false,
+        };
+        Self {
+            slots: vec![None, Some(display)],
+            free: Vec::new(),
+        }
+    }
+
+    fn create(&mut self, interface: Interface) -> u32 {
+        let object = Some(Object {
+            interface,
+            dead: false,
+        });
+        if let Some(id) = self.free.pop() {
+            self.slots[id as usize] = object;
+            id
+        } else {
+            self.slots.push(object);
+            self.slots.len() as u32 - 1
+        }
+    }
+
+    fn get(&self, id: u32) -> Option<&Object> {
+        self.slots.get(id as usize)?.as_ref()
+    }
+
+    fn destroy(&mut self, id: u32) {
+        if let Some(Some(object)) = self.slots.get_mut(id as usize) {
+            object.dead = true;
+        }
+    }
+
+    fn delete(&mut self, id: u32) {
+        if let Some(slot) = self.slots.get_mut(id as usize)
+            && id != DISPLAY
+            && slot.take().is_some()
+        {
+            self.free.push(id);
+        }
+    }
+}
+
+/// An id and the version it was bound with.
+#[derive(Clone, Copy)]
+struct Global {
+    name: u32,
+    id: u32,
+    version: u32,
+}
+
+#[derive(Default)]
+struct Globals {
+    compositor: Option<Global>,
+    shm: Option<Global>,
+    wm_base: Option<Global>,
+    seat: Option<Global>,
+    decoration: Option<Global>,
+    viewporter: Option<Global>,
+    fractional: Option<Global>,
+}
+
+struct Output {
+    global: Global,
+    scale: u32,
+    /// The surface is on it.
+    entered: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Size {
+    logical: (u32, u32),
+    buffer: (u32, u32),
+}
+
+struct Buffer {
+    id: u32,
+    size: (u32, u32),
+    map: Mapping,
+    /// Held by the compositor until `wl_buffer.release`.
+    busy: bool,
+}
+
+struct App {
+    conn: Conn,
+    objects: Objects,
+    registry: u32,
+    /// Ends the first round trip; `None` once it has, as the id gets reused.
+    registry_done: Option<u32>,
+    globals: Globals,
+    outputs: Vec<Output>,
+
+    surface: u32,
+    xdg_surface: u32,
+    toplevel: u32,
+    viewport: Option<u32>,
+    keyboard: Option<u32>,
+
+    /// Latest `xdg_toplevel.configure`, applied by `xdg_surface.configure`.
+    pending_size: (u32, u32),
+    /// The latest one said maximized or fullscreen.
+    pending_fixed: bool,
+    bounds: (u32, u32),
+    /// Logical size of the window, once configured.
+    window: Option<(u32, u32)>,
+    /// The last one that was neither maximized nor fullscreen.
+    floating: Option<(u32, u32)>,
+    ack: Option<u32>,
+    preferred_fraction: Option<u32>,
+    preferred_scale: Option<u32>,
+    buffer_scale: u32,
+
+    buffers: Vec<Buffer>,
+    frame: Option<u32>,
+    shown: Option<Size>,
+
+    keymap: Option<(OwnedFd, u32)>,
+    xkb: Option<xkb::Keyboard>,
+    modifiers: xkb::Modifiers,
+
+    picture: Option<Picture>,
+    renderer: CpuRenderer,
+    quit: bool,
+}
+
+/// Opens the window and runs until it is closed. `decoded` reaches the end of
+/// the stream once `decoder` has finished.
+pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Error> {
+    let mut objects = Objects::new();
+    let registry = objects.create(Interface::Registry);
+    let registry_done = objects.create(Interface::Callback);
+    let mut app = App {
+        conn,
+        objects,
+        registry,
+        registry_done: Some(registry_done),
+        globals: Globals::default(),
+        outputs: Vec::new(),
+        surface: 0,
+        xdg_surface: 0,
+        toplevel: 0,
+        viewport: None,
+        keyboard: None,
+        pending_size: (0, 0),
+        pending_fixed: false,
+        bounds: (0, 0),
+        window: None,
+        floating: None,
+        ack: None,
+        preferred_fraction: None,
+        preferred_scale: None,
+        buffer_scale: 1,
+        buffers: Vec::new(),
+        frame: None,
+        shown: None,
+        keymap: None,
+        xkb: None,
+        modifiers: xkb::Modifiers::default(),
+        picture: None,
+        renderer: CpuRenderer,
+        quit: false,
+    };
+    app.conn
+        .request(DISPLAY, request::DISPLAY_GET_REGISTRY)
+        .uint(registry);
+    app.conn
+        .request(DISPLAY, request::DISPLAY_SYNC)
+        .uint(registry_done);
+
+    let mut decoder = Some((decoder, decoded));
+    let mut warmed = false;
+    let mut open = true;
+    loop {
+        // Everything already received is handled before drawing, so that
+        // queued configures collapse into one frame.
+        while let Some(e) = app.next_event()? {
+            app.handle(e)?;
+        }
+        if app.quit {
+            return Ok(());
+        }
+        if !open {
+            return Err(Error::Disconnected);
+        }
+        app.draw()?;
+        if let Err(e) = app.conn.flush() {
+            return Err(app.write_error(e));
+        }
+        // Spawning the render threads while the compositor works on our first
+        // requests keeps it off the path to the first frame.
+        if !warmed && app.surface != 0 {
+            render::warm_up();
+            warmed = true;
+        }
+        // Compiling the keymap takes milliseconds: not before the first frame.
+        if app.shown.is_some() {
+            app.load_keymap();
+        }
+
+        // Further event sources join this array.
+        let watch = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let decode_fd = decoder.as_ref().map_or(-1, |(_, s)| s.as_raw_fd());
+        let mut fds = [watch(app.conn.fd()), watch(decode_fd)];
+        // SAFETY: a valid array of the given length; negative fds are ignored.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Error::Io("poll failed", e));
+        }
+        if fds[1].revents != 0
+            && let Some((thread, _)) = decoder.take()
+        {
+            let picture = thread.join().ok().flatten().ok_or(Error::NoImage)?;
+            app.picture = Some(picture);
+            app.set_title();
+        }
+        if fds[0].revents != 0 {
+            open = app
+                .conn
+                .fill()
+                .map_err(|e| Error::Io("cannot read from the compositor", e))?;
+        }
+    }
+}
+
+impl App {
+    fn next_event(&mut self) -> Result<Option<Event>, Error> {
+        let objects = &self.objects;
+        let takes_fd = |h: &Header| {
+            h.opcode == event::KEYBOARD_KEYMAP
+                && objects
+                    .get(h.object)
+                    .is_some_and(|o| o.interface == Interface::Keyboard)
+        };
+        Ok(self.conn.next_event(takes_fd)?)
+    }
+
+    /// A failed write usually means a protocol error is waiting to be read.
+    fn write_error(&mut self, e: io::Error) -> Error {
+        if !matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) {
+            return Error::Io("cannot write to the compositor", e);
+        }
+        if self.conn.fill().is_ok() {
+            while let Ok(Some(event)) = self.next_event() {
+                if let Err(e) = self.handle(event) {
+                    return e;
+                }
+            }
+        }
+        Error::Disconnected
+    }
+
+    fn handle(&mut self, e: Event) -> Result<(), Error> {
+        let Header { object, opcode, .. } = e.header;
+        let Some(&Object { interface, dead }) = self.objects.get(object) else {
+            return Ok(());
+        };
+        if dead {
+            return Ok(());
+        }
+        let mut args = Args::new(&e.body);
+        match (interface, opcode) {
+            (Interface::Display, event::DISPLAY_ERROR) => {
+                let object = args.uint()?;
+                let code = args.uint()?;
+                let message = String::from_utf8_lossy(args.string()?).into_owned();
+                let interface = self
+                    .objects
+                    .get(object)
+                    .map_or("unknown", |o| o.interface.name());
+                return Err(Error::Protocol {
+                    interface,
+                    object,
+                    code,
+                    message,
+                });
+            }
+            (Interface::Display, event::DISPLAY_DELETE_ID) => self.objects.delete(args.uint()?),
+            (Interface::Registry, event::REGISTRY_GLOBAL) => {
+                let name = args.uint()?;
+                let interface = args.string()?;
+                let version = args.uint()?;
+                self.global(name, interface, version);
+            }
+            (Interface::Registry, event::REGISTRY_GLOBAL_REMOVE) => {
+                self.global_remove(args.uint()?);
+            }
+            (Interface::Callback, event::CALLBACK_DONE) => {
+                if self.registry_done.take_if(|id| *id == object).is_some() {
+                    self.create_window()?;
+                } else if self.frame == Some(object) {
+                    self.frame = None;
+                }
+                // The server destroys callbacks; delete_id follows.
+                self.objects.destroy(object);
+            }
+            (Interface::WmBase, event::WM_BASE_PING) => {
+                let serial = args.uint()?;
+                self.conn
+                    .request(object, request::WM_BASE_PONG)
+                    .uint(serial);
+            }
+            (Interface::Toplevel, event::TOPLEVEL_CONFIGURE) => {
+                let w = args.int()?.max(0) as u32;
+                let h = args.int()?.max(0) as u32;
+                self.pending_size = (w, h);
+                let (states, _) = args.array()?.as_chunks();
+                self.pending_fixed = states.iter().any(|&s| {
+                    let state = u32::from_ne_bytes(s);
+                    state == STATE_MAXIMIZED || state == STATE_FULLSCREEN
+                });
+            }
+            (Interface::Toplevel, event::TOPLEVEL_CONFIGURE_BOUNDS) => {
+                let w = args.int()?.max(0) as u32;
+                let h = args.int()?.max(0) as u32;
+                self.bounds = (w, h);
+            }
+            (Interface::Toplevel, event::TOPLEVEL_CLOSE) => self.quit = true,
+            (Interface::XdgSurface, event::XDG_SURFACE_CONFIGURE) => {
+                self.ack = Some(args.uint()?);
+                let side = |new: u32, old: Option<u32>, default: u32, bound: u32| {
+                    let fallback = || {
+                        let limit = if bound == 0 { u32::MAX } else { bound };
+                        old.unwrap_or(default.min(limit))
+                    };
+                    if new == 0 { fallback() } else { new }
+                };
+                let (w, h) = self.pending_size;
+                let size = (
+                    side(w, self.floating.map(|s| s.0), DEFAULT_SIZE.0, self.bounds.0),
+                    side(h, self.floating.map(|s| s.1), DEFAULT_SIZE.1, self.bounds.1),
+                );
+                if self.window != Some(size) {
+                    trace!("configured {}x{}", size.0, size.1);
+                }
+                self.window = Some(size);
+                if !self.pending_fixed {
+                    self.floating = Some(size);
+                }
+            }
+            (Interface::FractionalScale, event::FRACTIONAL_SCALE_PREFERRED_SCALE) => {
+                let scale = args.uint()?;
+                if scale != 0 {
+                    trace!("preferred scale {scale}/120");
+                    self.preferred_fraction = Some(scale.min(MAX_SCALE * 120));
+                }
+            }
+            (Interface::Surface, event::SURFACE_PREFERRED_BUFFER_SCALE) => {
+                let scale = args.int()?;
+                self.preferred_scale = Some(scale.clamp(1, MAX_SCALE as i32) as u32);
+            }
+            (Interface::Surface, event::SURFACE_ENTER | event::SURFACE_LEAVE) => {
+                let id = args.uint()?;
+                if let Some(o) = self.outputs.iter_mut().find(|o| o.global.id == id) {
+                    o.entered = opcode == event::SURFACE_ENTER;
+                }
+            }
+            (Interface::Output, event::OUTPUT_SCALE) => {
+                let scale = args.int()?.clamp(1, MAX_SCALE as i32) as u32;
+                if let Some(o) = self.outputs.iter_mut().find(|o| o.global.id == object) {
+                    o.scale = scale;
+                }
+            }
+            (Interface::Buffer, event::BUFFER_RELEASE) => {
+                if let Some(b) = self.buffers.iter_mut().find(|b| b.id == object) {
+                    b.busy = false;
+                }
+                // Do not sit on the memory of an outgrown buffer.
+                if let Some(shown) = self.shown {
+                    self.destroy_stale_buffers(shown.buffer);
+                }
+            }
+            (Interface::Seat, event::SEAT_CAPABILITIES) => {
+                self.capabilities(args.uint()?);
+            }
+            (Interface::Keyboard, event::KEYBOARD_KEYMAP) => {
+                let format = args.uint()?;
+                let size = args.uint()?;
+                self.xkb = None;
+                // 1 is xkb_v1, the only format with text in it.
+                self.keymap = e.fd.filter(|_| format == 1).map(|fd| (fd, size));
+            }
+            (Interface::Keyboard, event::KEYBOARD_MODIFIERS) => {
+                let _serial = args.uint()?;
+                self.modifiers = xkb::Modifiers {
+                    depressed: args.uint()?,
+                    latched: args.uint()?,
+                    locked: args.uint()?,
+                    group: args.uint()?,
+                };
+                if let Some(k) = &mut self.xkb {
+                    k.update(self.modifiers);
+                }
+            }
+            (Interface::Keyboard, event::KEYBOARD_KEY) => {
+                let _serial = args.uint()?;
+                let _time = args.uint()?;
+                let key = args.uint()?;
+                if args.uint()? == 1 {
+                    self.load_keymap();
+                    if self.xkb.as_ref().is_some_and(|k| k.sym(key) == xkb::KEY_Q) {
+                        self.quit = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Creates an object of a global and returns it with the bound version.
+    fn bind(&mut self, name: u32, interface: Interface, version: u32) -> Global {
+        let id = self.objects.create(interface);
+        self.conn
+            .request(self.registry, request::REGISTRY_BIND)
+            .uint(name)
+            .string(interface.name())
+            .uint(version)
+            .uint(id);
+        Global { name, id, version }
+    }
+
+    fn global(&mut self, name: u32, interface: &[u8], advertised: u32) {
+        use Interface as I;
+        // The interfaces we want, with the highest version we know how to use.
+        let wanted = [
+            (I::Compositor, 6),
+            (I::Shm, 1),
+            (I::WmBase, 6),
+            (I::Seat, 5),
+            (I::Output, 3),
+            (I::DecorationManager, 1),
+            (I::Viewporter, 1),
+            (I::FractionalScaleManager, 1),
+        ];
+        let Some(&(kind, supported)) = wanted
+            .iter()
+            .find(|(i, _)| i.name().as_bytes() == interface)
+        else {
+            return;
+        };
+        let version = advertised.min(supported);
+        let taken = match kind {
+            I::Compositor => self.globals.compositor.is_some(),
+            I::Shm => self.globals.shm.is_some(),
+            I::WmBase => self.globals.wm_base.is_some(),
+            I::Seat => self.globals.seat.is_some(),
+            I::DecorationManager => self.globals.decoration.is_some(),
+            I::Viewporter => self.globals.viewporter.is_some(),
+            I::FractionalScaleManager => self.globals.fractional.is_some(),
+            _ => false,
+        };
+        if taken || version == 0 {
+            return;
+        }
+        let global = Some(self.bind(name, kind, version));
+        match kind {
+            I::Compositor => self.globals.compositor = global,
+            I::Shm => self.globals.shm = global,
+            I::WmBase => self.globals.wm_base = global,
+            I::Seat => self.globals.seat = global,
+            I::DecorationManager => self.globals.decoration = global,
+            I::Viewporter => self.globals.viewporter = global,
+            I::FractionalScaleManager => self.globals.fractional = global,
+            _ => self.outputs.extend(global.map(|global| Output {
+                global,
+                scale: 1,
+                entered: false,
+            })),
+        }
+    }
+
+    fn global_remove(&mut self, name: u32) {
+        if let Some(i) = self.outputs.iter().position(|o| o.global.name == name) {
+            let Global { id, version, .. } = self.outputs.remove(i).global;
+            if version >= 3 {
+                self.conn.request(id, request::OUTPUT_RELEASE);
+                self.objects.destroy(id);
+            }
+        }
+        if self.globals.seat.is_some_and(|s| s.name == name) {
+            self.capabilities(0);
+            self.globals.seat = None;
+        }
+    }
+
+    fn capabilities(&mut self, capabilities: u32) {
+        let Some(seat) = self.globals.seat else {
+            return;
+        };
+        let has_keyboard = capabilities & SEAT_CAPABILITY_KEYBOARD != 0;
+        if has_keyboard && self.keyboard.is_none() {
+            let id = self.objects.create(Interface::Keyboard);
+            self.conn
+                .request(seat.id, request::SEAT_GET_KEYBOARD)
+                .uint(id);
+            self.keyboard = Some(id);
+        } else if !has_keyboard && let Some(id) = self.keyboard.take() {
+            if seat.version >= 3 {
+                self.conn.request(id, request::KEYBOARD_RELEASE);
+            }
+            self.objects.destroy(id);
+            self.keymap = None;
+            self.xkb = None;
+        }
+    }
+
+    /// Compiles the keymap received last, if that is still to be done.
+    fn load_keymap(&mut self) {
+        let Some((fd, size)) = self.keymap.take() else {
+            return;
+        };
+        let map = if size <= MAX_KEYMAP_SIZE {
+            Mapping::private(&fd, size as usize)
+        } else {
+            Err(io::Error::other("too large"))
+        };
+        match map {
+            Ok(map) => self.xkb = xkb::Keyboard::new(map.bytes()),
+            Err(e) => eprintln!("rivvc: cannot map the keymap: {e}"),
+        }
+        match &mut self.xkb {
+            Some(k) => k.update(self.modifiers),
+            None => eprintln!("rivvc: no usable keymap, keys will not work"),
+        }
+    }
+
+    /// Asks for a toplevel window, without content yet.
+    fn create_window(&mut self) -> Result<(), Error> {
+        let missing = |name| Error::Other(format!("the compositor lacks {name}"));
+        let compositor = self
+            .globals
+            .compositor
+            .ok_or_else(|| missing("wl_compositor"))?;
+        self.globals.shm.ok_or_else(|| missing("wl_shm"))?;
+        let wm_base = self.globals.wm_base.ok_or_else(|| missing("xdg_wm_base"))?;
+
+        self.surface = self.objects.create(Interface::Surface);
+        self.conn
+            .request(compositor.id, request::COMPOSITOR_CREATE_SURFACE)
+            .uint(self.surface);
+        self.xdg_surface = self.objects.create(Interface::XdgSurface);
+        self.conn
+            .request(wm_base.id, request::WM_BASE_GET_XDG_SURFACE)
+            .uint(self.xdg_surface)
+            .uint(self.surface);
+        self.toplevel = self.objects.create(Interface::Toplevel);
+        self.conn
+            .request(self.xdg_surface, request::XDG_SURFACE_GET_TOPLEVEL)
+            .uint(self.toplevel);
+        self.conn
+            .request(self.toplevel, request::TOPLEVEL_SET_APP_ID)
+            .string("rivvc");
+        self.set_title();
+        if let Some(manager) = self.globals.decoration {
+            let id = self.objects.create(Interface::ToplevelDecoration);
+            self.conn
+                .request(
+                    manager.id,
+                    request::DECORATION_MANAGER_GET_TOPLEVEL_DECORATION,
+                )
+                .uint(id)
+                .uint(self.toplevel);
+            self.conn
+                .request(id, request::TOPLEVEL_DECORATION_SET_MODE)
+                .uint(DECORATION_SERVER_SIDE);
+        }
+        // A fractional scale is only usable with a viewport.
+        if let (Some(viewporter), Some(fractional)) =
+            (self.globals.viewporter, self.globals.fractional)
+        {
+            let viewport = self.objects.create(Interface::Viewport);
+            self.conn
+                .request(viewporter.id, request::VIEWPORTER_GET_VIEWPORT)
+                .uint(viewport)
+                .uint(self.surface);
+            self.viewport = Some(viewport);
+            let id = self.objects.create(Interface::FractionalScale);
+            self.conn
+                .request(
+                    fractional.id,
+                    request::FRACTIONAL_SCALE_MANAGER_GET_FRACTIONAL_SCALE,
+                )
+                .uint(id)
+                .uint(self.surface);
+        }
+        self.conn.request(self.surface, request::SURFACE_COMMIT);
+        trace!("globals bound");
+        Ok(())
+    }
+
+    fn set_title(&mut self) {
+        if self.toplevel == 0 {
+            return;
+        }
+        let title = self.picture.as_ref().map_or("rivvc", |p| &p.title);
+        self.conn
+            .request(self.toplevel, request::TOPLEVEL_SET_TITLE)
+            .string(title);
+    }
+
+    /// Scale in 120ths: what the compositor prefers or, before it has said so,
+    /// a guess from the outputs.
+    fn scale(&self) -> u32 {
+        let largest = |entered| {
+            let on = self.outputs.iter().filter(|o| o.entered || !entered);
+            on.map(|o| o.scale).max()
+        };
+        let guess = || largest(true).or_else(|| largest(false)).unwrap_or(1);
+        if self.viewport.is_some() {
+            return self.preferred_fraction.unwrap_or_else(|| guess() * 120);
+        }
+        // wl_surface.set_buffer_scale appeared in version 3.
+        if self.globals.compositor.is_none_or(|c| c.version < 3) {
+            return 120;
+        }
+        self.preferred_scale.unwrap_or_else(guess) * 120
+    }
+
+    fn target(&self) -> Result<Option<Size>, Error> {
+        let Some(logical) = self.window else {
+            return Ok(None);
+        };
+        let scale = u64::from(self.scale());
+        // Rounded half away from zero, as fractional-scale asks.
+        let side = |v: u32| {
+            u32::try_from((u64::from(v) * scale + 60) / 120)
+                .ok()
+                .filter(|&v| (1..=MAX_SIDE).contains(&v))
+                .ok_or_else(|| Error::Other(format!("unusable window size {logical:?}")))
+        };
+        Ok(Some(Size {
+            logical,
+            buffer: (side(logical.0)?, side(logical.1)?),
+        }))
+    }
+
+    fn ack_configure(&mut self) {
+        if let Some(serial) = self.ack.take() {
+            self.conn
+                .request(self.xdg_surface, request::XDG_SURFACE_ACK_CONFIGURE)
+                .uint(serial);
+        }
+    }
+
+    /// Commits a new frame if something changed and the compositor is ready.
+    fn draw(&mut self) -> Result<(), Error> {
+        if self.picture.is_none() {
+            return Ok(());
+        }
+        let Some(size) = self.target()? else {
+            return Ok(());
+        };
+        if self.shown == Some(size) {
+            if self.ack.is_some() {
+                self.ack_configure();
+                self.conn.request(self.surface, request::SURFACE_COMMIT);
+            }
+            return Ok(());
+        }
+        if self.frame.is_some() {
+            return Ok(());
+        }
+        let Some(index) = self.free_buffer(size.buffer)? else {
+            return Ok(());
+        };
+        let Some(picture) = &self.picture else {
+            return Ok(());
+        };
+        let (w, h) = size.buffer;
+        let scale = self.scale();
+        let buffer = &mut self.buffers[index];
+        let start = if trace::enabled() { trace::now() } else { 0 };
+        trace!("render start {w}x{h}, scale {scale}/120");
+        self.renderer
+            .render_fit(&picture.image, buffer.map.pixels_mut(), w, h, BACKGROUND);
+        trace!(
+            "render end {w}x{h}, {:.3} ms",
+            (trace::now() - start) as f64 / 1e6
+        );
+        buffer.busy = true;
+        let buffer = buffer.id;
+
+        self.ack_configure();
+        let surface = self.surface;
+        if let Some(viewport) = self.viewport {
+            self.conn
+                .request(viewport, request::VIEWPORT_SET_DESTINATION)
+                .int(size.logical.0 as i32)
+                .int(size.logical.1 as i32);
+        } else {
+            let scale = scale / 120;
+            if scale != self.buffer_scale {
+                self.conn
+                    .request(surface, request::SURFACE_SET_BUFFER_SCALE)
+                    .int(scale as i32);
+                self.buffer_scale = scale;
+            }
+        }
+        self.conn
+            .request(surface, request::SURFACE_ATTACH)
+            .uint(buffer)
+            .int(0)
+            .int(0);
+        let damage = if self.globals.compositor.is_some_and(|c| c.version >= 4) {
+            request::SURFACE_DAMAGE_BUFFER
+        } else {
+            request::SURFACE_DAMAGE
+        };
+        self.conn
+            .request(surface, damage)
+            .int(0)
+            .int(0)
+            .int(i32::MAX)
+            .int(i32::MAX);
+        let frame = self.objects.create(Interface::Callback);
+        self.conn
+            .request(surface, request::SURFACE_FRAME)
+            .uint(frame);
+        self.frame = Some(frame);
+        self.conn.request(surface, request::SURFACE_COMMIT);
+        if self.shown.is_none() {
+            trace!("first commit");
+        }
+        self.shown = Some(size);
+        Ok(())
+    }
+
+    /// Destroys the released buffers that are not of `size`.
+    fn destroy_stale_buffers(&mut self, size: (u32, u32)) {
+        let (conn, objects) = (&mut self.conn, &mut self.objects);
+        self.buffers.retain(|b| {
+            let keep = b.busy || b.size == size;
+            if !keep {
+                conn.request(b.id, request::BUFFER_DESTROY);
+                objects.destroy(b.id);
+            }
+            keep
+        });
+    }
+
+    /// Index of a buffer of `size` that we may write to, creating one if
+    /// needed.
+    fn free_buffer(&mut self, size: (u32, u32)) -> Result<Option<usize>, Error> {
+        self.destroy_stale_buffers(size);
+        if let Some(i) = self.buffers.iter().position(|b| !b.busy) {
+            return Ok(Some(i));
+        }
+        if self.buffers.iter().filter(|b| b.size == size).count() >= MAX_BUFFERS {
+            return Ok(None);
+        }
+        let buffer = self.create_buffer(size)?;
+        self.buffers.push(buffer);
+        Ok(Some(self.buffers.len() - 1))
+    }
+
+    fn create_buffer(&mut self, (w, h): (u32, u32)) -> Result<Buffer, Error> {
+        let io = |e| Error::Io("cannot create a shared memory buffer", e);
+        let too_large = || Error::Other(format!("window of {w}x{h} pixels is too large"));
+        let stride = w.checked_mul(4).ok_or_else(too_large)?;
+        // The protocol counts bytes in a signed 32-bit integer.
+        let len = stride
+            .checked_mul(h)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(too_large)?;
+        let shm = self.globals.shm.map_or(0, |g| g.id);
+        let (fd, map) = Mapping::shared(len as usize).map_err(io)?;
+        let pool = self.objects.create(Interface::ShmPool);
+        self.conn
+            .request(shm, request::SHM_CREATE_POOL)
+            .uint(pool)
+            .int(len);
+        self.conn.send_fd(fd.as_fd()).map_err(io)?;
+        let id = self.objects.create(Interface::Buffer);
+        self.conn
+            .request(pool, request::SHM_POOL_CREATE_BUFFER)
+            .uint(id)
+            .int(0)
+            .int(w as i32)
+            .int(h as i32)
+            .int(stride as i32)
+            .uint(WL_SHM_FORMAT_XRGB8888);
+        // The buffer keeps the memory alive on the other side.
+        self.conn.request(pool, request::SHM_POOL_DESTROY);
+        self.objects.destroy(pool);
+        Ok(Buffer {
+            id,
+            size: (w, h),
+            map,
+            busy: false,
+        })
+    }
+}

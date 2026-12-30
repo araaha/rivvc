@@ -1,0 +1,158 @@
+//! Decoding of untrusted image files into premultiplied ARGB.
+
+mod exif;
+mod gif;
+mod jpeg;
+mod png;
+mod sniff;
+mod webp;
+
+use std::alloc::{Layout, alloc_zeroed};
+use std::fmt;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+pub use sniff::{Format, sniff};
+
+/// Largest decoded image (800 MB of pixels).
+pub const MAX_PIXELS: usize = 200_000_000;
+/// Largest input file.
+pub const MAX_FILE_SIZE: u64 = 512 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied 0xAARRGGBB, row by row; the stride is `width`.
+    pub pixels: Vec<u32>,
+    /// Every pixel has alpha 0xFF.
+    pub opaque: bool,
+}
+
+#[derive(Debug)]
+pub enum DecodeError {
+    Io(io::Error),
+    NotRegularFile,
+    UnknownFormat,
+    TooLarge,
+    OutOfMemory,
+    Corrupt(Format, String),
+    Unsupported(Format, &'static str),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "cannot read file: {e}"),
+            Self::NotRegularFile => f.write_str("not a regular file"),
+            Self::UnknownFormat => f.write_str("unrecognised image format"),
+            Self::TooLarge => f.write_str("image is too large"),
+            Self::OutOfMemory => f.write_str("out of memory"),
+            Self::Corrupt(format, why) => write!(f, "invalid {format} image: {why}"),
+            Self::Unsupported(format, what) => write!(f, "unsupported {format} image: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+impl From<io::Error> for DecodeError {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::OutOfMemory => Self::OutOfMemory,
+            _ => Self::Io(e),
+        }
+    }
+}
+
+/// Reads and decodes a file. The format is detected from the content.
+pub fn decode_file(path: &Path) -> Result<Image, DecodeError> {
+    decode_bytes(&read_file(path)?)
+}
+
+/// Decodes an image held in memory.
+pub fn decode_bytes(data: &[u8]) -> Result<Image, DecodeError> {
+    match sniff(data).ok_or(DecodeError::UnknownFormat)? {
+        Format::Png => png::decode(data),
+        Format::Jpeg => jpeg::decode(data),
+        Format::Gif => gif::decode(data),
+        Format::Webp => webp::decode(data),
+    }
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>, DecodeError> {
+    // O_NONBLOCK keeps open() from waiting for the other end of a FIFO.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(DecodeError::NotRegularFile);
+    }
+    if meta.len() > MAX_FILE_SIZE {
+        return Err(DecodeError::TooLarge);
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(meta.len() as usize + 1)
+        .map_err(|_| DecodeError::OutOfMemory)?;
+    // The file may grow while we read it.
+    file.take(MAX_FILE_SIZE + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_FILE_SIZE {
+        return Err(DecodeError::TooLarge);
+    }
+    Ok(data)
+}
+
+/// Validates dimensions and returns the pixel count.
+fn pixel_count(format: Format, width: u32, height: u32) -> Result<usize, DecodeError> {
+    if width == 0 || height == 0 {
+        return Err(DecodeError::Corrupt(format, "zero size".into()));
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&n| n <= MAX_PIXELS)
+        .ok_or(DecodeError::TooLarge)
+}
+
+/// A fallible `vec![0; len]`; large blocks come back as untouched zero pages.
+fn zeroed(len: usize) -> Result<Vec<u32>, DecodeError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = Layout::array::<u32>(len).map_err(|_| DecodeError::TooLarge)?;
+    // SAFETY: the layout has a non-zero size.
+    let ptr = unsafe { alloc_zeroed(layout) }.cast::<u32>();
+    if ptr.is_null() {
+        return Err(DecodeError::OutOfMemory);
+    }
+    // SAFETY: allocated by the global allocator with the layout of [u32; len],
+    // and all-zero bytes are valid u32 values.
+    Ok(unsafe { Vec::from_raw_parts(ptr, len, len) })
+}
+
+/// Premultiplies straight-alpha pixels in place; returns whether all are opaque.
+fn premultiply(pixels: &mut [u32]) -> bool {
+    let mut all = 0xff;
+    for p in pixels {
+        let a = *p >> 24;
+        all &= a;
+        if a != 0xff {
+            let mul = |shift: u32| {
+                let t = ((*p >> shift) & 0xff) * a + 128;
+                ((t + (t >> 8)) >> 8) << shift
+            };
+            *p = a << 24 | mul(16) | mul(8) | mul(0);
+        }
+    }
+    all == 0xff
+}
+
+fn is_opaque(pixels: &[u32]) -> bool {
+    pixels.iter().fold(u32::MAX, |a, &p| a & p) >> 24 == 0xff
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,197 @@
+//! Turns command line arguments into the list of files to view.
+
+use std::cmp::Ordering;
+use std::ffi::OsString;
+use std::fmt;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+/// A directory could not be listed.
+#[derive(Debug)]
+pub struct CollectError {
+    pub path: PathBuf,
+    pub source: io::Error,
+}
+
+impl fmt::Display for CollectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot read directory {}: {}",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for CollectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Keeps file arguments in order and expands each directory argument to its
+/// files. Arguments that are not directories (even missing ones) are passed
+/// through, so that decoding them reports the problem. Directories that cannot
+/// be read are returned besides the files, which include what was listed of
+/// them before the failure.
+pub fn collect(args: &[OsString]) -> (Vec<PathBuf>, Vec<CollectError>) {
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    for arg in args {
+        let path = Path::new(arg);
+        if path.is_dir() {
+            if let Err(source) = list_dir(path, &mut out) {
+                errors.push(CollectError {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        } else {
+            out.push(path.to_path_buf());
+        }
+    }
+    (out, errors)
+}
+
+/// Appends the visible regular files (and symlinks to them) of `dir`, in
+/// natural order.
+fn list_dir(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut names = Vec::new();
+    let mut result = Ok(());
+    for entry in std::fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        };
+        let name = entry.file_name();
+        if name.as_bytes().starts_with(b".") {
+            continue;
+        }
+        // Comes from d_type; only symlinks need a stat.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
+            names.push(name);
+        }
+    }
+    names.sort_unstable_by(|a, b| natural_cmp(a.as_bytes(), b.as_bytes()));
+    out.extend(names.into_iter().map(|n| dir.join(n)));
+    result
+}
+
+/// Byte-wise comparison where runs of ASCII digits compare by numeric value.
+pub fn natural_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let x = digits(&a[i..]);
+            let y = digits(&b[j..]);
+            i += x.len();
+            j += y.len();
+            let (x, y) = (trim_zeros(x), trim_zeros(y));
+            let order = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
+            if order != Ordering::Equal {
+                return order;
+            }
+        } else if a[i] != b[j] {
+            return a[i].cmp(&b[j]);
+        } else {
+            i += 1;
+            j += 1;
+        }
+    }
+    // Names differing only in leading zeros still need a stable order.
+    (a.len() - i).cmp(&(b.len() - j)).then_with(|| a.cmp(b))
+}
+
+fn digits(s: &[u8]) -> &[u8] {
+    let n = s.iter().take_while(|c| c.is_ascii_digit()).count();
+    &s[..n]
+}
+
+fn trim_zeros(s: &[u8]) -> &[u8] {
+    &s[s.iter().take_while(|&&c| c == b'0').count()..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sorted(mut v: Vec<&[u8]>) -> Vec<&[u8]> {
+        v.sort_by(|a, b| natural_cmp(a, b));
+        v
+    }
+
+    #[test]
+    fn natural_order() {
+        let want: Vec<&[u8]> = vec![
+            b"1.png",
+            b"2.png",
+            b"010.png",
+            b"10.png",
+            b"a",
+            b"a2b3",
+            b"a2b10",
+            b"a10",
+            b"a99999999999999999999999999",
+            b"a100000000000000000000000000",
+            b"\xff1",
+            b"\xff2",
+            b"\xff10",
+        ];
+        let mut shuffled = want.clone();
+        shuffled.reverse();
+        assert_eq!(sorted(shuffled), want);
+    }
+
+    #[test]
+    fn collect_expands_directories() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("rivvc-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let odd = OsString::from_vec(b"3\xff".to_vec());
+        for name in ["10", "2", ".hidden", "sub/inner"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::write(dir.join(&odd), b"x").unwrap();
+        std::os::unix::fs::symlink("2", dir.join("4link")).unwrap();
+        std::os::unix::fs::symlink("sub", dir.join("5dirlink")).unwrap();
+        std::os::unix::fs::symlink("gone", dir.join("6broken")).unwrap();
+        let args = [OsString::from("missing"), dir.clone().into_os_string()];
+        let (got, errors) = collect(&args);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let want = [
+            PathBuf::from("missing"),
+            dir.join("2"),
+            dir.join(odd),
+            dir.join("4link"),
+            dir.join("10"),
+        ];
+        assert_eq!(got, want);
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn unreadable_directory_keeps_the_other_arguments() {
+        use std::fs::{Permissions, set_permissions};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rivvc-locked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        set_permissions(&dir, Permissions::from_mode(0o000)).unwrap();
+        // Root can list it anyway.
+        let locked = std::fs::read_dir(&dir).is_err();
+        let args = ["a".into(), dir.clone().into_os_string(), "b".into()];
+        let (got, errors) = collect(&args);
+        set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(got, [PathBuf::from("a"), PathBuf::from("b")]);
+        assert_eq!(errors.len(), usize::from(locked));
+        assert!(errors.iter().all(|e| e.path == dir));
+    }
+}
