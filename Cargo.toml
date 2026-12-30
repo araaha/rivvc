@@ -6,6 +6,10 @@ edition = "2024"
 [dependencies]
 libc = "0.2.192"
 
+# The fault injection sweeps take a minute without it.
+[profile.test]
+opt-level = 2
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
