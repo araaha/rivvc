@@ -11,6 +11,8 @@ use super::{
     DecodeError, Format, Image, MAX_PIXELS, clamp_to_alpha, exif, is_opaque, pixel_count, zeroed,
 };
 
+pub(super) mod anim;
+
 const RGB_FORMAT_BGRA: c_int = 4;
 /// Of the strictness checks, only this one: files from older encoders lack the
 /// properties that the others demand.
@@ -182,8 +184,9 @@ impl Drop for Handle<'_> {
     }
 }
 
-pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
-    let api = api()?;
+/// A decoder that has parsed `data`, and its thread count. The decoder keeps
+/// pointers into `data`, which the caller must keep unchanged while it lives.
+fn create<'a>(api: &'a Avif, data: &[u8]) -> Result<(Handle<'a>, c_int), DecodeError> {
     // SAFETY: no arguments.
     let decoder = unsafe { (api.avifDecoderCreate)() };
     if decoder.is_null() {
@@ -200,7 +203,7 @@ pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
         d.image_size_limit = MAX_PIXELS as u32;
         d.strict_flags = STRICT_CLAP_VALID;
     }
-    // SAFETY: `data` outlives the decoder, which does not copy it.
+    // SAFETY: the decoder does not copy `data`; see above.
     unsafe {
         check(
             api,
@@ -208,6 +211,13 @@ pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
         )?;
         check(api, (api.avifDecoderParse)(decoder.1))?;
     }
+    Ok((decoder, threads))
+}
+
+pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+    let api = api()?;
+    // `data` outlives the decoder, which is dropped on return.
+    let (decoder, threads) = create(api, data)?;
     // Refuse a large image before decoding it.
     // SAFETY: after a successful parse the image exists.
     let image = unsafe { &*(*decoder.1).image };

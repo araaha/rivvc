@@ -5,6 +5,8 @@ use std::ptr;
 
 use super::{DecodeError, Format, Image, is_opaque, pixel_count, zeroed};
 
+pub(super) mod anim;
+
 const DECODER_ABI: c_int = 0x0210;
 const DEMUX_ABI: c_int = 0x0107;
 const MODE_BGRA: c_int = 3;

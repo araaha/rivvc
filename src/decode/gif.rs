@@ -2,6 +2,8 @@
 
 use super::{DecodeError, Format, Image, MAX_PIXELS, is_opaque, pixel_count, zeroed};
 
+pub(super) mod anim;
+
 /// LZW codes are at most 12 bits.
 const CODES: usize = 4096;
 

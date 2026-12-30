@@ -1,5 +1,6 @@
 //! Decoding of untrusted image files into premultiplied ARGB.
 
+pub mod anim;
 mod avif;
 mod dl;
 mod exif;

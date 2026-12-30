@@ -12,6 +12,8 @@ use super::{
 };
 use crate::par;
 
+pub(super) mod anim;
+
 const TYPE_UINT8: c_int = 2;
 const NATIVE_ENDIAN: c_int = 0;
 const SUCCESS: c_int = 0;
