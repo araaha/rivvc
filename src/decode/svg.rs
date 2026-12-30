@@ -3,16 +3,35 @@
 //! Documents are loaded from memory without a base URI, which makes librsvg
 //! refuse every reference except `data:` URIs: neither local files nor the
 //! network are reachable. Its limits on parsing stay enabled.
+//!
+//! Its limits do not cover the cost of drawing: a tiny document can ask for
+//! minutes of filtering and a surface per group. Rendering is therefore
+//! stopped after `RENDER_DEADLINE`, with librsvg 2.59 or later. librsvg only
+//! looks between elements: one element's whole filter chain runs to its end,
+//! however long it takes and however many surfaces it allocates. The pixel caps
+//! reduce that cost but do not bound it.
 
 use std::ffi::{CStr, c_char, c_double, c_int, c_uint, c_void};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::dl::{Library, functions};
-use super::{DecodeError, Format, Image, MAX_PIXELS, gzip, is_opaque, pixel_count, sniff, zeroed};
+use super::{DecodeError, Format, Image, gzip, is_opaque, pixel_count, sniff, zeroed};
 
 /// Largest document, after decompression.
 pub(super) const MAX_SVG_SIZE: usize = 64 << 20;
+/// Largest raster made without being asked for a size; about a large screen.
+pub(super) const MAX_DEFAULT_PIXELS: usize = 16 << 20;
+/// Largest raster made at all; larger zooms go through `render_region`.
+const MAX_RENDER_PIXELS: usize = 64 << 20;
+/// How long one rendering may take.
+const RENDER_DEADLINE: Duration = Duration::from_secs(5);
+/// How often the watchdog looks for a cancellation.
+const CANCEL_POLL: Duration = Duration::from_millis(10);
 /// Largest side of a cairo image surface.
 const MAX_SIDE: u32 = 32767;
 /// Largest side of the whole image in `render_region`: cairo's coordinates are
@@ -100,9 +119,19 @@ functions! {
     }
 }
 
+// Optional: librsvg 2.59. The g_* functions come from GIO, a dependency.
+functions! {
+    Cancel {
+        fn rsvg_handle_set_cancellable_for_rendering(handle: *mut c_void, cancellable: *mut c_void);
+        fn g_cancellable_new() -> *mut c_void;
+        fn g_cancellable_cancel(cancellable: *mut c_void);
+    }
+}
+
 struct Api {
     rsvg: Rsvg,
     cairo: Cairo,
+    cancel: Option<Cancel>,
 }
 
 fn load() -> Result<Api, String> {
@@ -123,6 +152,7 @@ fn load() -> Result<Api, String> {
         Ok(Api {
             rsvg: Rsvg::load(&rsvg)?,
             cairo: Cairo::load(&cairo)?,
+            cancel: Cancel::load(&rsvg).ok(),
         })
     }
 }
@@ -157,12 +187,27 @@ fn take_error(api: &Api, error: *mut GError) -> DecodeError {
     }
 }
 
+/// Abandons an `SvgDocument` from another thread.
+#[derive(Clone)]
+pub struct SvgCanceller(Arc<AtomicBool>);
+
+impl SvgCanceller {
+    /// Makes the document's current and later renderings fail. One that is
+    /// under way stops only with librsvg 2.59 or later, and only between two
+    /// elements.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A parsed SVG or SVGZ document that can be rendered at any size.
 pub struct SvgDocument {
     api: &'static Api,
     handle: *mut c_void,
     width: f64,
     height: f64,
+    cancelled: Arc<AtomicBool>,
+    pub(super) deadline: Duration,
 }
 
 // SAFETY: the handle is owned by this value alone, and librsvg ties it to no
@@ -212,6 +257,8 @@ impl SvgDocument {
             handle,
             width: DEFAULT_SIDE,
             height: DEFAULT_SIDE,
+            cancelled: Arc::default(),
+            deadline: RENDER_DEADLINE,
         };
         // SAFETY: a valid handle.
         unsafe { (api.rsvg.rsvg_handle_set_dpi)(handle, DPI) };
@@ -277,16 +324,21 @@ impl SvgDocument {
         (self.width, self.height)
     }
 
-    /// The intrinsic size in whole pixels, scaled down to what can be rendered.
+    /// A handle with which another thread can abandon this document.
+    pub fn canceller(&self) -> SvgCanceller {
+        SvgCanceller(Arc::clone(&self.cancelled))
+    }
+
+    /// The intrinsic size in whole pixels, scaled down to about screen size.
     pub fn default_size(&self) -> (u32, u32) {
         let (w, h) = (self.width, self.height);
         let scale = 1f64
             .min(f64::from(MAX_SIDE) / w.max(h))
-            .min((MAX_PIXELS as f64 / w / h).sqrt());
+            .min((MAX_DEFAULT_PIXELS as f64 / w / h).sqrt());
         let side = |v: f64| ((v * scale).round() as u32).clamp(1, MAX_SIDE);
         let (w, mut h) = (side(w), side(h));
         // Rounding up must not take us over the limit.
-        h = h.min((MAX_PIXELS / w as usize) as u32);
+        h = h.min((MAX_DEFAULT_PIXELS / w as usize) as u32);
         (w, h)
     }
 
@@ -299,7 +351,8 @@ impl SvgDocument {
     /// Renders the `width` x `height` part at (`x`, `y`) of the document as if
     /// it were `full_width` x `full_height` pixels, without allocating the full
     /// raster. librsvg may still need larger temporary surfaces for groups with
-    /// opacity, masks or filters, and fails if it cannot make them.
+    /// opacity, masks or filters, and fails if it cannot make them. It also
+    /// fails if drawing takes too long or the document is cancelled.
     pub fn render_region(
         &self,
         full_width: u32,
@@ -317,6 +370,9 @@ impl SvgDocument {
             return Err(DecodeError::TooLarge);
         }
         let len = pixel_count(Format::Svg, width, height)?;
+        if len > MAX_RENDER_PIXELS {
+            return Err(DecodeError::TooLarge);
+        }
         if full_width == 0 || full_height == 0 {
             return Err(corrupt("zero size"));
         }
@@ -388,9 +444,12 @@ impl SvgDocument {
         }
         // SAFETY: a valid surface.
         let context = Context(cairo, unsafe { (cairo.cairo_create)(surface.1) });
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(stopped(true));
+        }
         let mut error = ptr::null_mut();
         // SAFETY: valid handle, context and viewport.
-        let ok = unsafe {
+        let mut render = || unsafe {
             (self.api.rsvg.rsvg_handle_render_document)(
                 self.handle,
                 context.1,
@@ -398,8 +457,17 @@ impl SvgDocument {
                 &mut error,
             )
         };
+        let (ok, interrupted) = match &self.api.cancel {
+            Some(cancel) => self.watched(cancel, render)?,
+            None => (render(), false),
+        };
         if ok == 0 {
-            return Err(take_error(self.api, error));
+            let error = take_error(self.api, error);
+            return Err(if interrupted {
+                stopped(self.cancelled.load(Ordering::Relaxed))
+            } else {
+                error
+            });
         }
         // SAFETY: valid context and surface.
         let status = unsafe {
@@ -411,6 +479,74 @@ impl SvgDocument {
         }
         Ok(())
     }
+
+    /// Runs `render` while a thread stands by to cancel it at the deadline or
+    /// on request. Returns its result and whether it was cancelled.
+    fn watched(
+        &self,
+        api: &Cancel,
+        render: impl FnOnce() -> c_int,
+    ) -> Result<(c_int, bool), DecodeError> {
+        struct Cancellable(*mut c_void);
+        // SAFETY: GCancellable is made to be cancelled from any thread.
+        unsafe impl Send for Cancellable {}
+
+        // SAFETY: no arguments; we own the one reference to the result.
+        let cancellable = unsafe { (api.g_cancellable_new)() };
+        let target = Cancellable(cancellable);
+        let (cancelled, deadline) = (&*self.cancelled, self.deadline);
+        // SAFETY: a valid handle and cancellable; the handle takes its own
+        // reference.
+        unsafe { (api.rsvg_handle_set_cancellable_for_rendering)(self.handle, cancellable) };
+        let result = thread::scope(|scope| {
+            // Dropping `done` wakes the watchdog at once.
+            let (done, wait) = mpsc::channel::<()>();
+            let watchdog = thread::Builder::new()
+                .name("svg-watchdog".into())
+                .spawn_scoped(scope, move || {
+                    let target = target;
+                    let start = Instant::now();
+                    loop {
+                        let left = deadline.saturating_sub(start.elapsed());
+                        if left.is_zero() || cancelled.load(Ordering::Relaxed) {
+                            // SAFETY: the scope ends before the last unref.
+                            unsafe { (api.g_cancellable_cancel)(target.0) };
+                            return true;
+                        }
+                        let slept = wait.recv_timeout(left.min(CANCEL_POLL));
+                        if slept != Err(RecvTimeoutError::Timeout) {
+                            return false;
+                        }
+                    }
+                })
+                .map_err(|_| DecodeError::OutOfMemory)?;
+            let ok = render();
+            drop(done);
+            Ok((ok, watchdog.join().unwrap_or(false)))
+        });
+        // SAFETY: drops the handle's reference, then ours.
+        unsafe {
+            (api.rsvg_handle_set_cancellable_for_rendering)(self.handle, ptr::null_mut());
+            (self.api.rsvg.g_object_unref)(cancellable);
+        }
+        result
+    }
+}
+
+fn stopped(cancelled: bool) -> DecodeError {
+    DecodeError::Unsupported(
+        Format::Svg,
+        if cancelled {
+            "rendering was cancelled"
+        } else {
+            "rendering takes too long"
+        },
+    )
+}
+
+#[cfg(test)]
+pub(super) fn can_interrupt() -> bool {
+    api().is_ok_and(|api| api.cancel.is_some())
 }
 
 pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {

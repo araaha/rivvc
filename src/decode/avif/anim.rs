@@ -9,6 +9,11 @@ use crate::decode::anim::{Parts, Source, check_limit};
 use crate::decode::dl::{Library, functions};
 use crate::decode::{DecodeError, Format, pixel_count};
 
+/// Estimated peak bytes per pixel while playing, ours, libavif's and the
+/// codec's: up to 44 (8 bits) and 82 (10 and 12 bits) measured with libavif
+/// 1.4 and dav1d 1.6 on 2000x2000 files with 4:4:4 and alpha, plus a margin.
+const BYTES_PER_PIXEL: usize = 48;
+const BYTES_PER_DEEP_PIXEL: usize = 96;
 const REPETITION_INFINITE: c_int = -1;
 const REPETITION_UNKNOWN: c_int = -2;
 
@@ -134,15 +139,18 @@ pub(in crate::decode) fn open(data: &[u8], limit: usize) -> Result<Option<Parts>
     // SAFETY: after a successful parse the image exists.
     let image = unsafe { &*sequence.head.image };
     let len = pixel_count(Format::Avif, image.width, image.height)?;
-    // Our canvas, the decoder's 4:4:4 planes with alpha at worst, and a second
-    // canvas while rotating or mirroring.
-    let planes = if image.depth > 8 { 8 } else { 4 };
+    let decoding = if image.depth > 8 {
+        BYTES_PER_DEEP_PIXEL
+    } else {
+        BYTES_PER_PIXEL
+    };
+    // A second canvas while rotating or mirroring.
     let copy = if image.transform_flags & (TRANSFORM_IROT | TRANSFORM_IMIR) != 0 {
         4
     } else {
         0
     };
-    check_limit(len.saturating_mul(4 + planes + copy), limit)?;
+    check_limit(len.saturating_mul(decoding + copy), limit)?;
     // The first frame gives the size after cropping and rotating.
     player.advance()?;
     player.render()?;

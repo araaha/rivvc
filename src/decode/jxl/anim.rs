@@ -14,6 +14,10 @@ use crate::decode::anim::{Parts, Source, check_limit};
 use crate::decode::dl::{Library, functions};
 use crate::decode::{DecodeError, Format, pixel_count, zeroed};
 
+/// Estimated peak bytes per pixel while playing, ours and the library's: up to
+/// 65 measured with libjxl 0.13 on 2000x2000 files, lossless and lossy, 8 and
+/// 16 bits, with alpha, plus a margin.
+const BYTES_PER_PIXEL: usize = 80;
 const FRAME: c_int = 0x400;
 const EVENTS: c_int = BASIC_INFO | COLOR_ENCODING | FRAME | FULL_IMAGE;
 
@@ -186,8 +190,7 @@ pub(in crate::decode) fn open(data: &[u8], limit: usize) -> Result<Option<Parts>
     }
     let (width, height) = (player.info.xsize, player.info.ysize);
     player.len = pixel_count(Format::Jxl, width, height)?;
-    // Our canvas and one reference canvas in the library.
-    check_limit(player.len.saturating_mul(8), limit)?;
+    check_limit(player.len.saturating_mul(BYTES_PER_PIXEL), limit)?;
     // An "animation" of one frame is a still image.
     if player.process()? != FRAME || player.header()?.is_last != 0 {
         return Ok(None);

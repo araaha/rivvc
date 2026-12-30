@@ -2,7 +2,10 @@
 //! saying so, where its library is not installed.
 
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use super::svg::MAX_DEFAULT_PIXELS;
 use super::*;
 
 #[path = "tests/system_fixtures.rs"]
@@ -297,14 +300,15 @@ fn svg_without_a_plain_size() {
     assert_eq!(size("width='1in' height='0.5in'"), (96, 48));
     assert_eq!(size("width='0.2' height='0.2'"), (1, 1));
     assert_eq!(size("width='1000000' height='10'"), (32767, 1));
-    let (w, h) = size("width='100000' height='100000'");
-    assert!(w as usize * h as usize <= MAX_PIXELS && w == h && w > 14000);
+    assert_eq!(size("width='100000' height='100000'"), (4096, 4096));
+    let (w, h) = size("width='8000' height='4000'");
+    assert!(w as usize * h as usize <= MAX_DEFAULT_PIXELS && w.abs_diff(2 * h) <= 1);
 
     let document = SvgDocument::open(SVG_QUAD).unwrap();
     for (w, h) in [(0, 1), (1, 0)] {
         assert!(document.render(w, h).is_err());
     }
-    for (w, h) in [(32768, 1), (20000, 20000), (u32::MAX, u32::MAX)] {
+    for (w, h) in [(32768, 1), (10000, 10000), (u32::MAX, u32::MAX)] {
         assert!(matches!(document.render(w, h), Err(DecodeError::TooLarge)));
     }
     assert!(document.render_region(u32::MAX, 8, 0, 0, 1, 1).is_err());
@@ -341,6 +345,44 @@ fn svg_hostile_documents() {
         &format!("<defs>{uses}</defs><use href='#u10'/>"),
     );
     assert!(decode_bytes(&data).is_err());
+}
+
+#[test]
+fn svg_slow_documents_are_stopped() {
+    if !installed(SVG_QUAD) || !svg::can_interrupt() {
+        return;
+    }
+    // Some seconds of filtering at 500x500, element by element.
+    let shapes = "<rect width='500' height='500' filter='url(#f)'/>".repeat(40);
+    let data = svg(
+        "width='500' height='500'",
+        &format!(
+            "<filter id='f'><feTurbulence baseFrequency='0.1' numOctaves='4'/></filter>{shapes}"
+        ),
+    );
+    let why = |result: Result<Image, DecodeError>| match result {
+        Err(DecodeError::Unsupported(Format::Svg, why)) => why,
+        other => panic!("not stopped: {:?}", other.map(|i| (i.width, i.height))),
+    };
+    let start = Instant::now();
+    let mut document = SvgDocument::open(&data).unwrap();
+    document.deadline = Duration::from_millis(50);
+    assert_eq!(why(document.render(500, 500)), "rendering takes too long");
+    // The next rendering starts afresh.
+    document.deadline = Duration::from_secs(60);
+    assert!(document.render(2, 2).is_ok());
+
+    let canceller = document.canceller();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(50));
+            canceller.cancel();
+        });
+        assert_eq!(why(document.render(500, 500)), "rendering was cancelled");
+    });
+    assert_eq!(why(document.render(2, 2)), "rendering was cancelled");
+    // Generous: one whole rendering takes about as long.
+    assert!(start.elapsed() < Duration::from_secs(4));
 }
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

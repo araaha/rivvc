@@ -21,7 +21,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub use sniff::{Format, sniff};
-pub use svg::SvgDocument;
+pub use svg::{SvgCanceller, SvgDocument};
 
 /// Largest decoded image (800 MB of pixels).
 pub const MAX_PIXELS: usize = 200_000_000;

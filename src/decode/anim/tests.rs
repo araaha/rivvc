@@ -314,7 +314,7 @@ fn memory_limit() {
             frame([0, 0, 4, 1], 3, &[2; 4]),
         ],
     );
-    for (data, enough) in [(&gif[..], 36), (WEBP, 192), (AVIF, 512), (JXL, 512)] {
+    for (data, enough) in [(&gif[..], 36), (WEBP, 192), (AVIF, 1536), (JXL, 2560)] {
         if !installed(data) {
             continue;
         }
@@ -326,6 +326,13 @@ fn memory_limit() {
             Ok(_) => panic!("opened"),
         }
         assert!(play(&mut animation_within(data, enough * 2)).len() >= 2);
+    }
+    // AVIF and JPEG XL are charged for their libraries' memory too.
+    for (data, per_pixel) in [(AVIF, 48), (JXL, 80)] {
+        if installed(data) {
+            let refused = open(data.to_vec(), 64 * per_pixel - 1);
+            assert!(matches!(refused, Err(e) if matches!(e.error, DecodeError::TooLarge)));
+        }
     }
     // The canvas fits, the first frame's indices do not, nor the saved pixels
     // of the second.

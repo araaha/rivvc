@@ -71,6 +71,9 @@ pub struct Frame<'a> {
 
 /// Opens an image for playing. `limit` bounds, in bytes, the pixel buffers held
 /// for an animation (not the file itself); still images are not subject to it.
+/// For AVIF and JPEG XL most of that memory is the library's own, which cannot
+/// be bounded: it is estimated from the image size before decoding, so a file
+/// that needs unusually much can still exceed the limit.
 pub fn open(data: Vec<u8>, limit: usize) -> Result<Opened, OpenError> {
     let parts = match sniff(&data) {
         Some(Format::Gif) => super::gif::anim::open(&data, limit),
