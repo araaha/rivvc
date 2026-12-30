@@ -260,6 +260,49 @@ fn bulk_rename_through_visible_names() {
     bulk(|i| format!("tmp{i}"));
 }
 
+/// A reorder of many files that is still going on while the batches are read,
+/// now and then late, adds up to the final listing.
+#[test]
+fn bulk_rename_with_a_slow_intermittent_reader() {
+    for hide in ["", "."] {
+        let t = Tmp::new();
+        let n = 500;
+        let name = |i: usize| format!("{i:03}.png");
+        for i in 0..n {
+            t.write(&name(i), &"x".repeat(i + 1));
+        }
+        let mut seen = disk(&t.dir());
+        let mut w = t.watch();
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let temp = |i: usize| format!("{hide}tmp{i}");
+                let steps = (0..n)
+                    .map(|i| (name(i), temp(i)))
+                    .chain((0..n).map(|i| (temp(i), name((i * 7 + 1) % n))));
+                for (step, (from, to)) in steps.enumerate() {
+                    t.mv(&from, &to);
+                    // Long enough, now and then, for a batch to end midway.
+                    if step % 170 == 169 {
+                        let ms = if step % 3 == 0 { 600 } else { 60 };
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                }
+            });
+            let mut pause = [0, 70, 1, 250].into_iter().cycle();
+            while !writer.is_finished() {
+                std::thread::sleep(Duration::from_millis(pause.next().unwrap()));
+                if let Some(c) = w.read().unwrap() {
+                    follow(&t.dir(), &c, &mut seen);
+                }
+            }
+        });
+        while let Some(c) = next(&mut w, Duration::from_millis(700)) {
+            follow(&t.dir(), &c, &mut seen);
+        }
+        assert_eq!(seen, disk(&t.dir()), "temporaries {hide:?}tmp");
+    }
+}
+
 #[test]
 fn hidden_park_is_waited_for() {
     let t = Tmp::new();

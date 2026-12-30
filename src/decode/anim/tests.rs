@@ -411,3 +411,81 @@ fn fuzz() {
         eprintln!("fuzz {name}: {rounds} inputs, {opened} animations, {frames} frames");
     }
 }
+
+/// `clap`, `irot` and `imir` apply to every frame of a sequence, as they do to
+/// the still image.
+#[test]
+fn avif_sequence_transforms() {
+    if !installed(AVIF_TRANSFORMED) {
+        return;
+    }
+    let mut a = animation(AVIF_TRANSFORMED.to_vec());
+    assert_eq!((a.width(), a.height()), (4, 8));
+    let frames = play_twice(&mut a);
+    const WHITE: u32 = 0xffff_ffff;
+    let want = [[WHITE, GREEN, BLUE, RED], [RED, BLUE, WHITE, GREEN]];
+    assert_eq!(frames.len(), want.len());
+    for ((pixels, ..), want) in frames.iter().zip(want) {
+        // The centres of the four quarters.
+        let got = [(1, 2), (3, 2), (1, 6), (3, 6)].map(|(x, y)| pixels[y * 4 + x]);
+        assert!(
+            got.iter().zip(want).all(|(&g, w)| close(g, w)),
+            "{got:08x?}"
+        );
+    }
+}
+
+#[test]
+fn first_frame_is_the_still_image() {
+    let gif = gif(
+        (4, 1),
+        None,
+        &[
+            frame([1, 0, 2, 1], 2, &[1, 2]),
+            frame([0, 0, 4, 1], 0, &[3; 4]),
+        ],
+    );
+    for data in [&gif[..], WEBP, AVIF, JXL, AVIF_TRANSFORMED] {
+        if !installed(data) {
+            continue;
+        }
+        let still = decode_bytes(data).unwrap();
+        let mut a = animation(data.to_vec());
+        assert_eq!((a.width(), a.height()), (still.width, still.height));
+        let first = a.next_frame().unwrap().unwrap();
+        assert_eq!(first.pixels, still.pixels);
+        assert_eq!(first.opaque, still.opaque);
+    }
+}
+
+/// Playing GIF and WebP animations loads no optional library. Runs itself in a
+/// new process, where no other test can have loaded them.
+#[test]
+fn gif_and_webp_animations_load_no_optional_library() {
+    const NAME: &str = "decode::anim::tests::gif_and_webp_animations_load_no_optional_library";
+    const CHILD: &str = "RIVVC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        // A wrong name would run nothing and succeed.
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        return;
+    }
+    let gif = gif(
+        (1, 1),
+        None,
+        &[frame([0, 0, 1, 1], 0, &[1]), frame([0, 0, 1, 1], 0, &[2])],
+    );
+    for data in [&gif[..], WEBP] {
+        decode_bytes(data).unwrap();
+        assert!(!play(&mut animation(data.to_vec())).is_empty());
+    }
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    for name in ["librsvg", "libcairo", "libavif", "libjxl"] {
+        assert!(!maps.contains(name), "{name} loaded");
+    }
+}
