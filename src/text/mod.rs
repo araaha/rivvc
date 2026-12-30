@@ -1,5 +1,12 @@
 //! Single-line text on premultiplied 0xAARRGGBB buffers, with FreeType.
+//!
+//! Characters the chosen font lacks are looked for in other installed fonts on
+//! a thread of their own, and are boxes until then. Poll
+//! [`TextRenderer::fd`] and call [`TextRenderer::process`] to redraw as they
+//! arrive. There is no shaping or right-to-left layout, and colour and bitmap
+//! fonts are not used as fallbacks.
 
+mod fallback;
 mod fontconfig;
 mod freetype;
 
@@ -8,12 +15,14 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
+use fallback::Fallbacks;
 use freetype::{Api, Face, Glyph};
 
 pub const DEFAULT_FAMILY: &str = "MesloLGS NF";
@@ -207,6 +216,8 @@ pub struct TextRenderer {
     metrics: HashMap<u32, Metrics>,
     /// The requested family was not found.
     fallback: bool,
+    /// Fonts for the characters this one lacks.
+    others: Fallbacks,
 }
 
 impl TextRenderer {
@@ -263,6 +274,7 @@ impl TextRenderer {
             glyphs: HashMap::new(),
             metrics: HashMap::new(),
             fallback: false,
+            others: Fallbacks::default(),
         };
         // Reports a face without usable sizes now rather than drawing nothing.
         let px = renderer.px(1.0);
@@ -274,6 +286,31 @@ impl TextRenderer {
     /// Whether the requested family was not found and another font is used.
     pub fn is_fallback(&self) -> bool {
         self.fallback
+    }
+
+    /// Readable when a lookup of missing characters has finished, after which
+    /// [`TextRenderer::process`] should be called. `None` until a character is
+    /// first missing, so ask again each time the poll set is built.
+    pub fn fd(&self) -> Option<RawFd> {
+        self.others.fd()
+    }
+
+    /// Takes in finished lookups without blocking. True if text looks different
+    /// than at the previous call, and should be redrawn.
+    pub fn process(&mut self) -> bool {
+        self.others.acknowledge();
+        self.take_in();
+        self.others.take_changed()
+    }
+
+    /// Only between strings, so that what was measured is what gets drawn.
+    fn take_in(&mut self) {
+        if self.others.receive() {
+            let others = &self.others;
+            // Forget the boxes of characters that now have a font.
+            self.glyphs
+                .retain(|&(c, _), g| g.face != 0 || others.slot(c).is_none());
+        }
     }
 
     /// The pixel size on a display of this scale.
@@ -304,7 +341,10 @@ impl TextRenderer {
         self.current == px
     }
 
+    /// The chosen font's line metrics, which fallback glyphs share. Also takes
+    /// in finished lookups, as every redraw starts here.
     pub fn metrics(&mut self, px: u32) -> Metrics {
+        self.take_in();
         let px = px.clamp(1, MAX_PX);
         if let Some(&m) = self.metrics.get(&px) {
             return m;
@@ -335,11 +375,15 @@ impl TextRenderer {
         if self.glyphs.contains_key(&(c, px)) {
             return;
         }
-        let glyph = self.set_px(px).then(|| self.face.render(c)).flatten();
+        let glyph = match self.others.slot(c) {
+            Some(slot) => self.others.render(slot, c, px),
+            None => self.set_px(px).then(|| self.face.render(c)).flatten(),
+        };
         if self.glyphs.len() >= MAX_GLYPHS {
             self.glyphs.clear();
         }
         let glyph = glyph.unwrap_or(Glyph {
+            face: 0,
             index: 0,
             left: 0,
             top: 0,
@@ -352,18 +396,32 @@ impl TextRenderer {
     }
 
     /// The kerning and the advance of `c` after the glyph `prev`, in 1/64
-    /// pixel, and the glyph's index.
-    fn step(&mut self, prev: Option<u32>, c: char, px: u32) -> (i64, i64, u32) {
+    /// pixel, and the glyph's face and index.
+    fn step(&mut self, prev: Option<(u8, u32)>, c: char, px: u32) -> (i64, i64, (u8, u32)) {
         self.load(c, px);
-        let (index, advance) = self
+        // Missing from the chosen font, unless already known to be elsewhere.
+        if self
             .glyphs
             .get(&(c, px))
-            .map_or((0, 0), |g| (g.index, g.advance));
+            .is_some_and(|g| g.face == 0 && g.index == 0)
+            && self.others.want(c)
+        {
+            self.glyphs.remove(&(c, px));
+            self.load(c, px);
+        }
+        let (face, index, advance) = self
+            .glyphs
+            .get(&(c, px))
+            .map_or((0, 0, 0), |g| (g.face, g.index, g.advance));
         let kern = match prev {
-            Some(prev) if self.set_px(px) => self.face.kerning(prev, index),
+            Some((other, prev)) if other == face => match face {
+                0 if self.set_px(px) => self.face.kerning(prev, index),
+                0 => 0,
+                slot => self.others.kerning(slot, prev, index, px),
+            },
             _ => 0,
         };
-        (kern.into(), advance.into(), index)
+        (kern.into(), advance.into(), (face, index))
     }
 
     /// The width of `text` in pixels.
@@ -371,10 +429,11 @@ impl TextRenderer {
         let px = px.clamp(1, MAX_PX);
         let (mut pen, mut prev) = (0i64, None);
         for c in text.chars() {
-            let (kern, advance, index) = self.step(prev, visible(c), px);
+            let (kern, advance, glyph) = self.step(prev, visible(c), px);
             pen += kern + advance;
-            prev = Some(index);
+            prev = Some(glyph);
         }
+        self.others.send();
         pixels(pen)
     }
 
@@ -439,15 +498,16 @@ impl TextRenderer {
             if x.saturating_add(pen >> 6) >= clip.1.min(canvas.width as i64) + i64::from(px) {
                 break;
             }
-            let (kern, advance, index) = self.step(prev, c, px);
+            let (kern, advance, glyph) = self.step(prev, c, px);
             pen += kern;
             if let Some(g) = self.glyphs.get(&(c, px)) {
                 let gx = x.saturating_add((pen + 32) >> 6) + i64::from(g.left);
                 canvas.glyph(g, gx, baseline - i64::from(g.top), color, clip);
             }
             pen += advance;
-            prev = Some(index);
+            prev = Some(glyph);
         }
+        self.others.send();
     }
 }
 

@@ -1,3 +1,4 @@
+use super::fallback::{MAX_CHARS, State};
 use super::*;
 
 /// A renderer for the system's monospace font, or `None` if it has none.
@@ -225,4 +226,144 @@ fn drawing_stays_inside_the_clip() {
         let mut canvas = Canvas::new(&mut buf, 100, 30, 100);
         r.draw(&mut canvas, x, y, "W\n", u32::MAX, !0, (0, 100));
     }
+}
+
+/// The state of the process that only a fallback lookup may change.
+fn resources() -> (usize, usize, bool) {
+    let count = |dir| fs::read_dir(dir).unwrap().count();
+    let maps = fs::read_to_string("/proc/self/maps").unwrap();
+    (
+        count("/proc/self/task"),
+        count("/proc/self/fd"),
+        maps.contains("libfontconfig"),
+    )
+}
+
+/// Runs in a process of its own, as other tests load fontconfig and start
+/// threads.
+#[test]
+fn covered_text_needs_no_fallback_machinery() {
+    const FONT: &str = "RIVVC_TEST_FONT";
+    if let Some(font) = std::env::var_os(FONT) {
+        let before = resources();
+        assert!(!before.2);
+        let mut r = TextRenderer::from_file(Path::new(&font), 0, DEFAULT_SIZE).unwrap();
+        r.prewarm();
+        let mut buf = vec![0; 200 * 30];
+        let mut canvas = Canvas::new(&mut buf, 200, 30, 200);
+        let px = r.px(1.0);
+        r.metrics(px);
+        r.truncate("covered-name.png", px, 40, Keep::End);
+        r.draw(&mut canvas, 0, 20, "abc 123\n", px, !0, (0, 200));
+        assert!(!r.process());
+        assert_eq!(r.fd(), None);
+        assert_eq!(resources(), before);
+        return;
+    }
+    if renderer().is_none() {
+        return;
+    }
+    let Ok(found) = fontconfig::find("monospace") else {
+        return;
+    };
+    let test = "text::tests::covered_text_needs_no_fallback_machinery";
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--test-threads=1", "--quiet"])
+        .env(FONT, found.path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Waits for the lookups in progress, and returns whether text changed.
+fn settle(r: &mut TextRenderer) -> bool {
+    let mut changed = false;
+    while r.others.chars.values().any(|&s| s == State::Pending) {
+        let mut fds = libc::pollfd {
+            fd: r.fd().expect("a lookup without a descriptor"),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        let n = unsafe { libc::poll(&mut fds, 1, 60_000) };
+        assert_eq!(n, 1, "no answer from fontconfig");
+        changed |= r.process();
+    }
+    changed
+}
+
+/// A character the monospace font lacks and another installed font has.
+fn foreign(r: &TextRenderer) -> Option<char> {
+    let chars: Vec<char> = "中あ한اשกअ".chars().filter(|&c| !r.face.has(c)).collect();
+    let found = fontconfig::Sorted::load()?.find(&chars);
+    let c = found.iter().find(|(_, font)| font.is_some()).map(|f| f.0);
+    if c.is_none() {
+        eprintln!("skipping: no fallback font for any of the test characters");
+    }
+    c
+}
+
+#[test]
+fn missing_glyphs_come_from_another_font() {
+    let Some(mut r) = renderer() else { return };
+    let Some(c) = foreign(&r) else { return };
+    let px = r.px(2.0);
+    let text = format!("a{c}b");
+    let boxed = r.measure(&text, px);
+    assert!(r.fd().is_some());
+    assert_eq!(r.glyphs[&(c, px)].face, 0);
+    // Until it is taken in, the box stays.
+    assert_eq!(r.measure(&text, px), boxed);
+    assert!(settle(&mut r));
+    assert!(!r.process());
+
+    let width = r.measure(&text, px);
+    let glyph = &r.glyphs[&(c, px)];
+    assert_ne!(glyph.face, 0);
+    assert!(!glyph.coverage.is_empty());
+    let advances: i32 = ['a', c, 'b']
+        .iter()
+        .map(|c| r.glyphs[&(*c, px)].advance)
+        .sum();
+    // No kerning in a monospace font or across fonts.
+    assert_eq!(width, pixels(advances.into()));
+    assert_eq!(r.truncate(&text, px, width, Keep::Start), text);
+    let cut = r.truncate(&text, px, width - 1, Keep::Start);
+    assert!(r.measure(&cut, px) < width);
+
+    let mut buf = vec![0; 200 * 60];
+    let mut canvas = Canvas::new(&mut buf, 200, 60, 200);
+    r.draw(&mut canvas, 0, 40, &c.to_string(), px, !0, (0, 200));
+    assert!(buf.iter().any(|&p| p != 0));
+
+    // Another size needs no lookup.
+    let small = r.px(1.0);
+    r.measure(&text, small);
+    assert_ne!(r.glyphs[&(c, small)].face, 0);
+    assert!(r.glyphs[&(c, small)].advance < r.glyphs[&(c, px)].advance);
+}
+
+#[test]
+fn characters_no_font_has_are_asked_for_once() {
+    let Some(mut r) = renderer() else { return };
+    let px = r.px(1.0);
+    // A noncharacter, which no font may have.
+    let width = r.measure("\u{10ffff}", px);
+    assert!(!settle(&mut r));
+    assert_eq!(r.others.chars[&'\u{10ffff}'], State::Missing);
+    assert_eq!(r.measure("\u{10ffff}", px), width);
+    assert_eq!(r.others.chars.len(), 1);
+}
+
+#[test]
+fn many_distinct_characters_stay_bounded() {
+    let Some(mut r) = renderer() else { return };
+    let px = r.px(1.0);
+    let many: String = ('\u{3400}'..).take(3 * MAX_CHARS).collect();
+    r.measure(&many, px);
+    assert!(r.others.chars.len() <= MAX_CHARS);
+    assert!(r.glyphs.len() <= MAX_GLYPHS);
+    // Dropping with a lookup in progress does not wait for it.
+    r.measure("\u{ac00}", px);
+    drop(r);
 }
