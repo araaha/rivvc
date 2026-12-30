@@ -2,5 +2,6 @@
 
 pub mod decode;
 pub mod files;
+pub mod gallery;
 mod par;
 pub mod render;
