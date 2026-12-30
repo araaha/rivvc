@@ -140,7 +140,13 @@ impl Action {
         self.navigates()
             || matches!(
                 self,
-                Self::Pan(_) | Self::PagePan(_) | Self::ZoomIn | Self::ZoomOut
+                Self::Pan(_)
+                    | Self::PagePan(_)
+                    | Self::ZoomIn
+                    | Self::ZoomOut
+                    | Self::Move(_)
+                    | Self::PageUp
+                    | Self::PageDown
             )
     }
 

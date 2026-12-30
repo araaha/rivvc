@@ -1,6 +1,7 @@
 //! The window: protocol state, drawing and the event loop.
 
 mod exec;
+mod gallery;
 mod seat;
 mod status;
 
@@ -9,11 +10,12 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use rivvc::action::Action;
+use rivvc::action::{Action, Mode};
 use rivvc::bar::Position;
 use rivvc::browse::{Browser, Opened};
 use rivvc::config::Config;
@@ -205,6 +207,32 @@ struct Shown {
     picture: Picture,
     /// `None` without a bar.
     bar: Option<status::BarState>,
+    /// What a command would act on; see `App::sight_id`.
+    sight: u64,
+    /// The cells, if it is the gallery.
+    grid: Option<Rc<gallery::Frame>>,
+}
+
+/// Part of a buffer that differs from what the compositor has.
+#[derive(Clone, Copy)]
+struct Damage {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+impl Damage {
+    const ALL: Self = Self::rows(0, i32::MAX);
+
+    const fn rows(y: i32, height: i32) -> Self {
+        Self {
+            x: 0,
+            y,
+            width: i32::MAX,
+            height,
+        }
+    }
 }
 
 struct Buffer {
@@ -213,6 +241,8 @@ struct Buffer {
     map: Mapping,
     /// What has been rendered into it, apart from the bar.
     holds: Option<Picture>,
+    /// The same for the gallery.
+    grid: Option<Rc<gallery::Frame>>,
     /// Held by the compositor until `wl_buffer.release`.
     busy: bool,
 }
@@ -307,6 +337,7 @@ struct App {
     /// Shown in the bar until the time.
     message: Option<(String, Instant)>,
     info: status::FileInfo,
+    gallery: gallery::Gallery,
 }
 
 /// Opens the window and runs until it is closed. `decoded` reaches the end of
@@ -322,6 +353,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
             Ok((read, write))
         })
         .map_err(|e| Error::Io("cannot create a socket pair", e))?;
+    let gallery = gallery::Gallery::new(&config);
     let mut app = App {
         conn,
         objects,
@@ -370,6 +402,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         font_pending: false,
         message: None,
         info: status::FileInfo::default(),
+        gallery,
     };
     if app.config.exec_disabled {
         app.notify("config file ignored: exec bindings are off".into());
@@ -414,6 +447,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         if drew && let Some(browser) = &mut app.browser {
             browser.drawn();
         }
+        app.thumbnails_tick();
         // Spawning the render threads while the compositor works on our first
         // requests keeps it off the path to the first frame.
         if !warmed && app.surface != 0 {
@@ -438,6 +472,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
             watch(decode_fd),
             watch(browser_fd),
             watch(app.wake.0.as_raw_fd()),
+            watch(app.gallery.fd()),
         ];
         let timeout = app.timeout(Instant::now());
         // SAFETY: a valid array of the given length; negative fds are ignored.
@@ -456,10 +491,17 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
                 .map_or(usize::MAX, |mb| mb.saturating_mul(1 << 20));
             let browser = Browser::new(opened, limit).map_err(|e| Error::Io("cannot browse", e))?;
             app.browser = Some(browser);
-            app.image_changed();
+            if app.config.gallery.start {
+                app.switch_mode(Mode::Gallery);
+            } else {
+                app.image_changed();
+            }
         }
         if fds[2].revents != 0 && app.browser.as_mut().is_some_and(Browser::process) {
             app.image_changed();
+        }
+        if fds[4].revents != 0 {
+            app.gallery.take();
         }
         if fds[0].revents != 0 {
             open = app
@@ -589,7 +631,7 @@ impl App {
                 } else if self.frame == Some(object) {
                     self.frame = None;
                     if let Some(shown) = &self.shown {
-                        self.sight.presented(shown.picture.image);
+                        self.sight.presented(shown.sight);
                     }
                 }
                 // The server destroys callbacks; delete_id follows.
@@ -829,15 +871,18 @@ impl App {
         if self.toplevel == 0 {
             return;
         }
-        let gone = self.browser.as_ref().is_some_and(Browser::is_gone);
-        let title = self.browser.as_ref().filter(|_| !gone).map_or_else(
+        let gone = self.is_empty();
+        let file = self.selected().filter(|_| !gone);
+        let file = file.and_then(|id| self.browser.as_ref()?.path_of(id));
+        let title = file.map_or_else(
             || match gone {
                 true => "no files left - rivvc".to_owned(),
                 false => "rivvc".to_owned(),
             },
-            |b| {
+            |path| {
                 // Keeps the title within a protocol message.
-                let name = b.name().to_string_lossy();
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                let name = name.to_string_lossy();
                 let name: String = name.chars().take(MAX_TITLE).collect();
                 format!("{name} - rivvc")
             },
@@ -852,9 +897,12 @@ impl App {
         let Some(browser) = &self.browser else {
             return;
         };
-        let image = browser.image();
-        self.view.set_image(image.width, image.height);
-        self.image_serial += 1;
+        // Started in the gallery, there may be none yet.
+        if browser.has_image() {
+            let image = browser.image();
+            self.view.set_image(image.width, image.height);
+            self.image_serial += 1;
+        }
         self.set_title();
     }
 
@@ -908,13 +956,28 @@ impl App {
         if self.browser.is_none() {
             return Ok(false);
         }
+        let empty = self.is_empty();
+        if self.gallery.active && !empty {
+            return self.draw_gallery();
+        }
+        if !empty && let Some(browser) = &self.browser {
+            // Back from the gallery, which stays up until the image is there.
+            if !browser.has_image() && !browser.is_pending() {
+                self.switch_mode(Mode::Gallery);
+                self.show_message("no image could be decoded".into());
+                return self.draw_gallery();
+            }
+            if !browser.has_image() || self.gallery.leaving && browser.is_pending() {
+                return Ok(false);
+            }
+            self.gallery.leaving = false;
+        }
         let Some(size) = self.target()? else {
             return Ok(false);
         };
         let (w, h) = size.buffer;
         let scale = self.scale();
         let ratio = f64::from(scale) / 120.0;
-        let empty = self.browser.as_ref().is_some_and(Browser::is_gone);
         if empty {
             // For the notice, even with the bar hidden.
             self.load_font();
@@ -955,6 +1018,8 @@ impl App {
             } else {
                 None
             },
+            sight: self.image_serial,
+            grid: None,
         };
         if self.shown.as_ref() == Some(&next) {
             if self.ack.is_some() {
@@ -998,6 +1063,7 @@ impl App {
                 );
             }
             buffer.holds = Some(picture);
+            buffer.grid = None;
             trace!(
                 "render end {w}x{area}, {:.3} ms",
                 (trace::now() - start) as f64 / 1e6
@@ -1010,8 +1076,6 @@ impl App {
         }
         // The compositor already has this picture: only the bar differs.
         let bar_only = !empty && self.shown.as_ref().is_some_and(|s| s.picture == picture);
-        buffer.busy = true;
-        let buffer = buffer.id;
         if let Some(state) = &next.bar {
             let start = if trace::enabled() { trace::now() } else { 0 };
             if empty {
@@ -1029,6 +1093,20 @@ impl App {
         {
             self.set_title();
         }
+        let damage = if bar_only {
+            let y = if picture.top == 0 { area } else { 0 };
+            Damage::rows(y as i32, bar as i32)
+        } else {
+            Damage::ALL
+        };
+        self.commit(index, size, scale, &[damage], next);
+        Ok(true)
+    }
+
+    /// Hands buffer `index` to the compositor; it shows `next`.
+    fn commit(&mut self, index: usize, size: Size, scale: u32, damage: &[Damage], next: Shown) {
+        self.buffers[index].busy = true;
+        let buffer = self.buffers[index].id;
         self.ack_configure();
         let surface = self.surface;
         if let Some(viewport) = self.viewport {
@@ -1052,23 +1130,19 @@ impl App {
             .int(0);
         // Damage in buffer pixels appeared in version 4; before it, everything.
         let buffers = self.globals.compositor.is_some_and(|c| c.version >= 4);
-        let damage = if buffers {
-            request::SURFACE_DAMAGE_BUFFER
+        let (request, damage) = if buffers {
+            (request::SURFACE_DAMAGE_BUFFER, damage)
         } else {
-            request::SURFACE_DAMAGE
+            (request::SURFACE_DAMAGE, &[Damage::ALL][..])
         };
-        let (y, height) = if buffers && bar_only {
-            let y = if picture.top == 0 { area } else { 0 };
-            (y as i32, bar as i32)
-        } else {
-            (0, i32::MAX)
-        };
-        self.conn
-            .request(surface, damage)
-            .int(0)
-            .int(y)
-            .int(i32::MAX)
-            .int(height);
+        for d in damage {
+            self.conn
+                .request(surface, request)
+                .int(d.x)
+                .int(d.y)
+                .int(d.width)
+                .int(d.height);
+        }
         let frame = self.objects.create(Interface::Callback);
         self.conn
             .request(surface, request::SURFACE_FRAME)
@@ -1085,7 +1159,6 @@ impl App {
                 .map_or_else(Default::default, Browser::name)
         );
         self.shown = Some(next);
-        Ok(true)
     }
 
     /// Destroys the released buffers that are not of `size`.
@@ -1150,6 +1223,7 @@ impl App {
             size: (w, h),
             map,
             holds: None,
+            grid: None,
             busy: false,
         })
     }

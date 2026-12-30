@@ -41,9 +41,24 @@ foreground = "#ebdbb2"
 # Any module name may be given its own fg and bg.
 mode = { fg = "#242424", bg = "#ebdbb2" }
 
-# For the gallery, which does not exist yet.
+[gallery]
+# true: start in the gallery, as `rivvc --gallery` does.
+start = false
+# Behind the image with the cursor, and the border around it.
+selected = "#3c3836"
+border = "#ebdbb2"
+# Border and corner of a marked image.
+mark = "#fb4934"
+# A thumbnail that is not there yet, and a file that cannot be decoded.
+placeholder = "#504945"
+failed = "#cc241d"
+# The window background unless set.
+# background = "#242424"
+
+# Thumbnails of the gallery.
 [thumbnails]
-# Pixels, 16 to 1024.
+# Side of a thumbnail in logical pixels, 16 to 1024. "=" and "-" step through
+# 32, 64, 96, 128 and 160.
 size = 128
 # MB on disk.
 cache_limit = 512
@@ -60,7 +75,9 @@ background = "folder"
 # A count typed first repeats: 5n goes five files on, 10l pans ten steps, 3=
 # zooms three steps and 5G goes to the fifth file.
 #
-# Actions: next, previous, first, last, skip N, pan DIR, page-pan DIR,
+# Actions: next, previous, first, last, skip N, mode viewer, mode gallery,
+# move DIR, page-up, page-down, thumb-larger, thumb-smaller, pan DIR,
+# page-pan DIR,
 # zoom-in, zoom-out, actual-size, center, scale MODE, rotate-left,
 # rotate-right, flip-horizontal, flip-vertical, toggle-antialiasing,
 # toggle-fullscreen, toggle-bar, cancel, quit, none and
@@ -71,10 +88,9 @@ background = "folder"
 # refused while another image is loading. If this file has a syntax error or
 # cannot be read, it is ignored and nothing is bound to exec, "X" included.
 #
-# Not implemented yet (they do nothing): print-quit, mode, slideshow, reload,
+# Not implemented yet (they do nothing): print-quit, slideshow, reload,
 # remove, alternate, toggle-checkerboard, toggle-animation, frame-next,
-# frame-previous, move, nudge, page-up, page-down, thumb-larger,
-# thumb-smaller, toggle-mark, mark-next, unmark-previous, mark-range,
+# frame-previous, nudge, toggle-mark, mark-next, unmark-previous, mark-range,
 # invert-marks, unmark-all, next-marked, previous-marked, visual-select, cut,
 # paste-after, paste-before, move-to-position, move-to-start, move-to-end,
 # undo, redo, write-order.
@@ -146,7 +162,6 @@ timeout = 1000
 "s" = "slideshow"
 "<Esc>" = "cancel"
 
-# The gallery does not exist yet.
 [keys.gallery]
 "q" = "quit"
 "Q" = "print-quit"

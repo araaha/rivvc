@@ -1,0 +1,625 @@
+//! The gallery: moving the cursor, drawing the grid and keeping its thumbnails
+//! coming.
+
+use std::collections::{HashMap, HashSet};
+use std::os::fd::RawFd;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rivvc::action::{Action, Direction, Mode};
+use rivvc::bar::Position;
+use rivvc::browse::Browser;
+use rivvc::config::{Config, ThumbnailBackground};
+use rivvc::decode::Image;
+use rivvc::gallery::paint::{self, Style, Thumb, Tile};
+use rivvc::gallery::{Layout, Rect};
+use rivvc::thumb::{self, Background, Item, Scheduler};
+
+use super::{App, Damage, Picture, Shown, Size};
+use crate::trace::{self, trace};
+use crate::wl::request;
+
+/// Tells the cells of the gallery from the images of the viewer, which are
+/// numbered from one, where what is on screen is identified.
+const CELL: u64 = 1 << 63;
+
+/// What the grid of a frame depends on, apart from the cells themselves.
+#[derive(Clone, Copy, PartialEq)]
+struct Key {
+    size: Size,
+    bar: u32,
+    top: u32,
+    scroll: u64,
+    columns: usize,
+}
+
+/// The grid as drawn into a buffer.
+#[derive(PartialEq)]
+pub(super) struct Frame {
+    key: Key,
+    tiles: Vec<Tile>,
+}
+
+impl Frame {
+    /// The cells that differ, if only cells do.
+    fn changed<'a>(&'a self, old: &'a Frame) -> Option<impl Iterator<Item = &'a Tile>> {
+        let same = self.key == old.key
+            && self.tiles.len() == old.tiles.len()
+            && (self.tiles.iter().zip(&old.tiles)).all(|(a, b)| a.rect == b.rect);
+        same.then(|| {
+            let pairs = self.tiles.iter().zip(&old.tiles);
+            pairs.filter(|(a, b)| a != b).map(|(a, _)| a)
+        })
+    }
+}
+
+pub(super) struct Gallery {
+    pub active: bool,
+    /// Gone back to the viewer, which has not drawn yet.
+    pub leaving: bool,
+    /// Side of a thumbnail in logical pixels.
+    size: u32,
+    scroll: u64,
+    scheduler: Option<Scheduler>,
+    /// It could not be started.
+    broken: bool,
+    /// `Browser::revision` of the list the scheduler has.
+    listed: Option<u64>,
+    background: Background,
+    /// The thumbnails at the size shown: source and result, by id.
+    scaled: HashMap<u64, (Arc<Image>, Arc<Image>)>,
+    /// The side they were scaled to fit.
+    side: u32,
+    cursor: usize,
+    direction: thumb::Direction,
+    /// Every visible thumbnail was there in the last frame.
+    complete: bool,
+    /// The cells a page further on, to be scaled before they are scrolled to.
+    ahead: std::ops::Range<usize>,
+}
+
+impl Gallery {
+    pub fn new(config: &Config) -> Self {
+        Self {
+            active: false,
+            leaving: false,
+            size: config.thumbnails.size,
+            scroll: 0,
+            scheduler: None,
+            broken: false,
+            listed: None,
+            background: Background::Off,
+            scaled: HashMap::new(),
+            side: 0,
+            cursor: 0,
+            direction: thumb::Direction::Forward,
+            complete: false,
+            ahead: 0..0,
+        }
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.scheduler.as_ref().map_or(-1, Scheduler::fd)
+    }
+
+    /// Clears the wakeup; `draw` asks for what it needs.
+    pub fn take(&self) {
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.take();
+        }
+    }
+
+    /// Starts the scheduler if need be and brings its list up to date.
+    fn sync(&mut self, config: &Config, browser: &Browser) -> Option<&Scheduler> {
+        if self.scheduler.is_none() && !self.broken {
+            let t = &config.thumbnails;
+            let scheduler = Scheduler::new(thumb::Config {
+                cache_dir: thumb::default_dir(),
+                cache_limit_mb: t.cache_limit,
+                memory_limit_mb: t.memory_limit,
+                background: self.background,
+            });
+            match scheduler {
+                Ok(scheduler) => self.scheduler = Some(scheduler),
+                Err(e) => {
+                    rivvc::errln!("rivvc: no thumbnails: {e}");
+                    self.broken = true;
+                }
+            }
+        }
+        let scheduler = self.scheduler.as_ref()?;
+        if self.listed != Some(browser.revision()) {
+            self.listed = Some(browser.revision());
+            let item = |&id: &u64| {
+                Some(Item {
+                    id,
+                    path: browser.path_of(id)?.to_path_buf(),
+                })
+            };
+            scheduler.set_items(browser.order().ids().iter().filter_map(item).collect());
+        }
+        Some(scheduler)
+    }
+
+    fn set_background(&mut self, background: Background) {
+        if let Some(scheduler) = &self.scheduler
+            && self.background != background
+        {
+            self.background = background;
+            scheduler.set_background(background);
+        }
+    }
+
+    /// Scales what is in memory of the next page, so that scrolling there only
+    /// has to draw.
+    fn prepare(&mut self, browser: &Browser) {
+        let Some(scheduler) = &self.scheduler else {
+            return;
+        };
+        let ids = browser.order().ids();
+        let end = self.ahead.end.min(ids.len());
+        let mut wanted = Vec::new();
+        let mut jobs = Vec::new();
+        for &id in ids.get(self.ahead.start.min(end)..end).unwrap_or_default() {
+            if let Some(source) = scheduler.get(id)
+                && !(self.scaled.get(&id)).is_some_and(|(from, _)| Arc::ptr_eq(from, &source))
+            {
+                let size = paint::shown_size((source.width, source.height), self.side);
+                wanted.push(id);
+                jobs.push((source, size));
+            }
+        }
+        let shrunk = paint::shrink_all(&jobs);
+        for ((id, (source, _)), image) in wanted.into_iter().zip(jobs).zip(shrunk) {
+            self.scaled.insert(id, (source, image));
+        }
+    }
+
+    /// The thumbnails of the cells `visible`.
+    fn tiles(
+        &mut self,
+        browser: &Browser,
+        layout: &Layout,
+        visible: std::ops::Range<usize>,
+        side: u32,
+    ) -> Vec<Tile> {
+        if self.side != side {
+            self.side = side;
+            self.scaled.clear();
+        }
+        let order = browser.order();
+        let ids = order.ids().get(visible.clone()).unwrap_or_default();
+        let scheduler = self.scheduler.as_ref();
+        let mut jobs = Vec::new();
+        let mut wanted = Vec::new();
+        let mut tiles = Vec::with_capacity(ids.len());
+        for (position, &id) in visible.zip(ids) {
+            let thumb = match scheduler.and_then(|s| s.get(id)) {
+                Some(source) => match self.scaled.get(&id) {
+                    Some((from, to)) if Arc::ptr_eq(from, &source) => Thumb::Image(to.clone()),
+                    _ => {
+                        let size = paint::shown_size((source.width, source.height), side);
+                        wanted.push((tiles.len(), id));
+                        jobs.push((source, size));
+                        Thumb::Loading
+                    }
+                },
+                None if browser.is_bad(id) || scheduler.is_some_and(|s| s.is_failed(id)) => {
+                    Thumb::Failed
+                }
+                None => Thumb::Loading,
+            };
+            tiles.push(Tile {
+                rect: layout.cell_rect(position),
+                thumb,
+                selected: order.cursor() == Some(position),
+                marked: order.is_marked(id),
+            });
+        }
+        let shrunk = paint::shrink_all(&jobs);
+        for (((tile, id), (source, _)), image) in wanted.into_iter().zip(jobs).zip(shrunk) {
+            tiles[tile].thumb = Thumb::Image(image.clone());
+            self.scaled.insert(id, (source, image));
+        }
+        // A few pages are kept for going back and forth.
+        if self.scaled.len() > 4 * ids.len() {
+            let ids: HashSet<u64> = ids.iter().copied().collect();
+            self.scaled.retain(|id, _| ids.contains(id));
+        }
+        tiles
+    }
+}
+
+impl App {
+    pub(super) fn mode(&self) -> Mode {
+        if self.gallery.active {
+            Mode::Gallery
+        } else {
+            Mode::Viewer
+        }
+    }
+
+    /// Identifies what commands would act on: the image of the viewer, or the
+    /// cell with the cursor.
+    pub(super) fn sight_id(&self) -> u64 {
+        match &self.browser {
+            Some(browser) if self.gallery.active => {
+                browser.order().cursor_id().map_or(0, |id| CELL | id)
+            }
+            _ => self.image_serial,
+        }
+    }
+
+    /// The file under the cursor, or of the image shown.
+    pub(super) fn selected(&self) -> Option<u64> {
+        let browser = self.browser.as_ref()?;
+        if self.gallery.active {
+            browser.order().cursor_id()
+        } else {
+            Some(browser.current())
+        }
+    }
+
+    /// No file is left to show.
+    pub(super) fn is_empty(&self) -> bool {
+        self.browser.as_ref().is_some_and(|b| {
+            if self.gallery.active {
+                b.count() == 0
+            } else {
+                b.is_gone()
+            }
+        })
+    }
+
+    pub(super) fn switch_mode(&mut self, mode: Mode) {
+        let gallery = mode == Mode::Gallery;
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        if self.gallery.active == gallery {
+            return;
+        }
+        if gallery {
+            browser.enter_gallery();
+            self.gallery.active = true;
+            self.gallery.leaving = false;
+            self.drop_drag();
+            self.set_title();
+        } else {
+            let changed = browser.leave_gallery();
+            self.gallery.active = false;
+            self.gallery.leaving = true;
+            if changed {
+                self.image_changed();
+            } else {
+                self.set_title();
+            }
+        }
+    }
+
+    /// Returns false for what is the same as in the viewer.
+    pub(super) fn gallery_act(&mut self, action: &Action, count: Option<u32>) -> bool {
+        let times = count.unwrap_or(1);
+        let signed = isize::try_from(times).unwrap_or(isize::MAX);
+        match *action {
+            Action::Move(Direction::Left) => self.step(-signed),
+            Action::Move(Direction::Right) => self.step(signed),
+            Action::Move(Direction::Up) => self.move_cursor(|l, at| l.move_rows(at, -signed)),
+            Action::Move(Direction::Down) => self.move_cursor(|l, at| l.move_rows(at, signed)),
+            Action::PageUp => self.turn_page(-signed),
+            Action::PageDown => self.turn_page(signed),
+            Action::Next => self.step(signed),
+            Action::Previous => self.step(-signed),
+            Action::Skip(n) => self.step((n as isize).saturating_mul(signed)),
+            // A count is the position, from one.
+            Action::First | Action::Last => {
+                let at = count.map(|n| n.saturating_sub(1) as usize);
+                let end = if *action == Action::First {
+                    0
+                } else {
+                    usize::MAX
+                };
+                self.move_cursor(|_, _| at.unwrap_or(end));
+            }
+            Action::ThumbLarger | Action::ThumbSmaller => {
+                let larger = *action == Action::ThumbLarger;
+                for _ in 0..times.min(paint::SIZES.len() as u32) {
+                    self.gallery.size = paint::step_size(self.gallery.size, larger);
+                }
+            }
+            // Only for an image.
+            Action::Pan(_)
+            | Action::PagePan(_)
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::ActualSize
+            | Action::Scale(_)
+            | Action::Center
+            | Action::RotateLeft
+            | Action::RotateRight
+            | Action::FlipHorizontal
+            | Action::FlipVertical
+            | Action::ToggleAntialiasing => {}
+            _ => return false,
+        }
+        true
+    }
+
+    fn step(&mut self, by: isize) {
+        self.move_cursor(|_, at| at.saturating_add_signed(by));
+    }
+
+    fn move_cursor(&mut self, to: impl FnOnce(&Layout, usize) -> usize) {
+        let Some(layout) = self.grid() else {
+            return;
+        };
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        let order = browser.order_mut();
+        if let Some(at) = order.cursor() {
+            order.set_cursor(to(&layout, at));
+        }
+    }
+
+    /// Moves the cursor and the grid together, so that it stays where it is on
+    /// screen.
+    fn turn_page(&mut self, pages: isize) {
+        let mut moved = 0;
+        self.move_cursor(|layout, at| {
+            let to = layout.move_pages(at, pages);
+            moved = layout.cell_rect(to).y - layout.cell_rect(at).y;
+            to
+        });
+        self.gallery.scroll = self.gallery.scroll.saturating_add_signed(moved);
+    }
+
+    /// The grid as it would be drawn now.
+    fn grid(&mut self) -> Option<Layout> {
+        let size = self.target().ok()??;
+        let ratio = f64::from(self.scale()) / 120.0;
+        let bar = self.gallery_bar(size.buffer.1, ratio);
+        let count = self.browser.as_ref()?.count();
+        Some(self.layout((size.buffer.0, size.buffer.1 - bar), ratio, count))
+    }
+
+    fn gallery_bar(&mut self, height: u32, ratio: f64) -> u32 {
+        if self.config.bar.visible {
+            self.bar_height(height, ratio)
+        } else {
+            0
+        }
+    }
+
+    fn layout(&self, (w, h): (u32, u32), ratio: f64, count: usize) -> Layout {
+        let viewport = Rect { x: 0, y: 0, w, h };
+        let cell = self.gallery.size + 2 * paint::BORDER;
+        let scroll = self.gallery.scroll;
+        Layout::new(viewport, cell, paint::PADDING, ratio, count, scroll)
+    }
+
+    /// Prepares thumbnails: all the time in the gallery, and in the viewer only
+    /// while it has nothing else to do, so that no image waits for them. To be
+    /// called after `draw`, never before the first frame.
+    pub(super) fn thumbnails_tick(&mut self) {
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        if self.shown.is_none() {
+            return;
+        }
+        let gallery = &mut self.gallery;
+        let quiet = !gallery.active && browser.is_quiet();
+        if !gallery.active && !quiet && gallery.scheduler.is_none() {
+            return;
+        }
+        if gallery.sync(&self.config, browser).is_none() {
+            return;
+        }
+        if gallery.active || quiet {
+            let fresh = browser.take_fresh();
+            if let Some(scheduler) = &gallery.scheduler {
+                for (id, image, stamp) in fresh {
+                    scheduler.offer(id, image, stamp);
+                }
+                if quiet {
+                    // Nothing is visible, so all of it is background work.
+                    let at = browser.position();
+                    scheduler.set_view(thumb::View {
+                        visible: at..at,
+                        cursor: at,
+                        direction: thumb::Direction::Forward,
+                    });
+                }
+            }
+        }
+        let background = match self.config.thumbnails.background {
+            _ if !gallery.active && !quiet => Background::Off,
+            ThumbnailBackground::Folder => Background::Folder,
+            ThumbnailBackground::Nearby => Background::Nearby,
+            ThumbnailBackground::Off => Background::Off,
+        };
+        gallery.set_background(background);
+        if gallery.active && gallery.complete {
+            gallery.prepare(browser);
+        }
+    }
+
+    /// `draw` for the gallery with files in it.
+    pub(super) fn draw_gallery(&mut self) -> Result<bool, super::Error> {
+        let Some(size) = self.target()? else {
+            return Ok(false);
+        };
+        let (w, h) = size.buffer;
+        let scale = self.scale();
+        let ratio = f64::from(scale) / 120.0;
+        let bar = self.gallery_bar(h, ratio);
+        let area = h - bar;
+        let top = match self.config.bar.position {
+            Position::Top => bar,
+            Position::Bottom => 0,
+        };
+        let Some(browser) = &self.browser else {
+            return Ok(false);
+        };
+        let Some(cursor) = browser.order().cursor() else {
+            return Ok(false);
+        };
+        let mut layout = self.layout((w, area), ratio, browser.count());
+        let scroll = layout.scroll_to_show(cursor);
+        self.gallery.scroll = scroll;
+        layout = self.layout((w, area), ratio, browser.count());
+
+        if cursor != self.gallery.cursor {
+            self.gallery.direction = if cursor > self.gallery.cursor {
+                thumb::Direction::Forward
+            } else {
+                thumb::Direction::Backward
+            };
+            self.gallery.cursor = cursor;
+        }
+        let visible = layout.visible();
+        let page = visible.len();
+        let ahead = match self.gallery.direction {
+            thumb::Direction::Forward => visible.end..visible.end + page,
+            thumb::Direction::Backward => visible.start.saturating_sub(page)..visible.start,
+        };
+        self.gallery.ahead = ahead;
+        let direction = self.gallery.direction;
+        if let Some(scheduler) = self.gallery.sync(&self.config, browser) {
+            scheduler.set_view(thumb::View {
+                visible: visible.clone(),
+                cursor,
+                direction,
+            });
+        }
+        // A cell's side, less its border.
+        let side = paint::image_side(layout.cell_rect(0).w, ratio);
+        let tiles = self.gallery.tiles(browser, &layout, visible, side);
+        let complete = tiles.iter().all(|t| t.thumb != Thumb::Loading);
+        let frame = Rc::new(Frame {
+            key: Key {
+                size,
+                bar,
+                top,
+                scroll,
+                columns: layout.columns(),
+            },
+            tiles,
+        });
+        let next = Shown {
+            picture: Picture {
+                size,
+                image: 0,
+                placement: self.view.placement(),
+                bar,
+                top,
+                rough: false,
+                empty: false,
+            },
+            bar: if bar > 0 && self.text.is_some() {
+                self.bar_state()
+            } else {
+                None
+            },
+            sight: self.sight_id(),
+            grid: Some(frame.clone()),
+        };
+        if self.shown.as_ref() == Some(&next) {
+            if self.ack.is_some() {
+                self.ack_configure();
+                self.conn.request(self.surface, request::SURFACE_COMMIT);
+            }
+            return Ok(false);
+        }
+        if self.frame.is_some() {
+            return Ok(false);
+        }
+        let Some(index) = self.free_buffer(size.buffer)? else {
+            return Ok(false);
+        };
+
+        let start = if trace::enabled() { trace::now() } else { 0 };
+        let style = self.style();
+        let buffer = &mut self.buffers[index];
+        buffer.holds = None;
+        let stride = w as usize;
+        let pixels =
+            &mut buffer.map.pixels_mut()[top as usize * stride..][..area as usize * stride];
+        let mut painted = 0;
+        match buffer.grid.as_deref().and_then(|old| frame.changed(old)) {
+            Some(changed) => {
+                for tile in changed {
+                    paint::paint_tile(pixels, w, tile, &style, ratio);
+                    painted += 1;
+                }
+            }
+            None => {
+                paint::paint(pixels, w, &frame.tiles, &style, ratio);
+                painted = frame.tiles.len();
+            }
+        }
+        buffer.grid = Some(frame.clone());
+        if next.bar.is_none() && bar > 0 {
+            let from = if top == 0 { area } else { 0 };
+            let (from, rows) = (from as usize * stride, bar as usize * stride);
+            buffer.map.pixels_mut()[from..from + rows].fill(self.config.background | 0xff00_0000);
+        }
+        if let Some(state) = &next.bar {
+            self.draw_bar(index, state, bar, ratio);
+        }
+        trace!(
+            "gallery render {painted} cells, {:.3} ms",
+            (trace::now().saturating_sub(start)) as f64 / 1e6
+        );
+
+        // What differs from the frame the compositor has.
+        let old = self
+            .shown
+            .as_ref()
+            .and_then(|s| Some((s, s.grid.as_deref()?)));
+        let damage = match old.and_then(|(s, grid)| Some((s, frame.changed(grid)?))) {
+            Some((shown, changed)) => {
+                let mut damage: Vec<Damage> = changed
+                    .map(|t| {
+                        let y = t.rect.y.max(0);
+                        let end = (t.rect.y + i64::from(t.rect.h)).min(area.into());
+                        Damage {
+                            x: t.rect.x as i32,
+                            y: (y + i64::from(top)) as i32,
+                            width: t.rect.w as i32,
+                            height: (end - y).max(0) as i32,
+                        }
+                    })
+                    .collect();
+                if shown.bar != next.bar {
+                    let y = if top == 0 { area } else { 0 };
+                    damage.push(Damage::rows(y as i32, bar as i32));
+                }
+                damage
+            }
+            None => vec![Damage::ALL],
+        };
+        if self.shown.as_ref().is_some_and(|s| s.sight != next.sight) {
+            self.set_title();
+        }
+        let was_complete = std::mem::replace(&mut self.gallery.complete, complete);
+        self.commit(index, size, scale, &damage, next);
+        if complete && !was_complete {
+            trace!("gallery page complete");
+        }
+        Ok(true)
+    }
+
+    fn style(&self) -> Style {
+        let g = &self.config.gallery;
+        Style {
+            background: g.background.unwrap_or(self.config.background),
+            selected: g.selected,
+            border: g.border,
+            mark: g.mark,
+            placeholder: g.placeholder,
+            failed: g.failed,
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use rivvc::action::{Action, Direction, Mode, ScaleMode};
+use rivvc::action::{Action, Direction, ScaleMode};
 use rivvc::browse::Nav;
 use rivvc::keymap::Match;
 use rivvc::view;
@@ -199,9 +199,7 @@ impl App {
         let now = Instant::now();
         self.message = None;
         self.sight.key(!self.engine.pending().is_empty());
-        let matches = self
-            .engine
-            .feed(&self.config.keys, Mode::Viewer, input, now);
+        let matches = self.engine.feed(&self.config.keys, self.mode(), input, now);
         // What the key did by itself can be repeated by holding it, without
         // the count.
         let repeating = matches
@@ -227,7 +225,8 @@ impl App {
     pub(super) fn keys_tick(&mut self) {
         let now = Instant::now();
         if self.engine.deadline().is_some_and(|at| now >= at) {
-            let matches = self.engine.timeout(&self.config.keys, Mode::Viewer, now);
+            let mode = self.mode();
+            let matches = self.engine.timeout(&self.config.keys, mode, now);
             self.run(matches);
         }
     }
@@ -241,8 +240,14 @@ impl App {
         let Some(action) = self.repeating.clone() else {
             return;
         };
-        // Moving on before the last image was seen would only pile up work.
-        if action.navigates() && !self.image_on_screen() {
+        // Moving on before the last image, or the last move of the cursor, was
+        // seen would only pile up work.
+        let seen = if self.gallery.active {
+            self.frame.is_none()
+        } else {
+            !action.navigates() || self.image_on_screen()
+        };
+        if !seen {
             return;
         }
         self.act(&action, None);
@@ -269,6 +274,9 @@ impl App {
     /// files, pans or zooms that many steps, or is the position for `first` and
     /// `last`; other actions ignore it.
     fn act(&mut self, action: &Action, count: Option<u32>) {
+        if self.gallery.active && self.gallery_act(action, count) {
+            return;
+        }
         let times = count.unwrap_or(1);
         // Keeps a silly count from stalling us.
         let steps = times.min(view::ZOOM_STEPS.len() as u32);
@@ -305,7 +313,8 @@ impl App {
             Action::Exec(ref exec) => self.exec(exec),
             Action::ToggleBar => self.toggle_bar(),
             Action::Cancel => self.message = None,
-            // Gallery, slideshow, marks and the rest do not exist yet.
+            Action::SwitchMode(mode) => self.switch_mode(mode),
+            // Slideshow, marks and the rest do not exist yet.
             _ => self.show_message("not implemented yet".into()),
         }
     }
@@ -336,6 +345,17 @@ impl App {
         })
     }
 
+    /// Ends a drag of the image.
+    pub(super) fn drop_drag(&mut self) {
+        if self
+            .pointer
+            .as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.dragging))
+        {
+            self.set_cursor(SHAPE_DEFAULT);
+        }
+    }
+
     pub(super) fn pointer_event(&mut self, e: Event) -> Result<(), Error> {
         let (sx, sy) = self.pixel_ratio();
         // Without frames every scroll event stands alone.
@@ -346,9 +366,16 @@ impl App {
             let top = f64::from(p.top);
             (top, top + f64::from(p.size.buffer.1 - p.bar))
         });
+        // The gallery has no use for the mouse.
+        let ignore = self.gallery.active
+            && !matches!(e.header.opcode, event::POINTER_ENTER | event::POINTER_LEAVE);
         let Some(pointer) = &mut self.pointer else {
             return Ok(());
         };
+        if ignore {
+            pointer.wheel = Wheel::default();
+            return Ok(());
+        }
         let mut args = Args::new(&e.body);
         match e.header.opcode {
             event::POINTER_ENTER => {

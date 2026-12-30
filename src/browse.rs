@@ -15,6 +15,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 use crate::cache::{Cache, Value, levels_bytes};
 use crate::decode::{self, DecodeError, Image};
+use crate::order::model::Model;
+use crate::thumb::Stamp;
 use crate::{files, render};
 
 /// Images decoded ahead in the direction of travel, and behind it.
@@ -23,6 +25,8 @@ const BEHIND: usize = 1;
 /// Threads that are kept free of background work, so that the image being
 /// waited for does not queue even while a decode nobody wants any more runs.
 const URGENT_THREADS: usize = 2;
+/// Newly decoded images remembered for `take_fresh`.
+const MAX_FRESH: usize = AHEAD + BEHIND + 1;
 
 type ReadFn = dyn Fn(&Path) -> Result<Vec<u8>, DecodeError> + Send + Sync;
 type DimensionsFn = dyn Fn(&[u8]) -> Option<(u32, u32)> + Send + Sync;
@@ -48,15 +52,19 @@ pub struct Opened {
     paths: Vec<PathBuf>,
     bad: Vec<bool>,
     index: usize,
-    image: Arc<Image>,
+    /// `None` if it was not asked for.
+    image: Option<Arc<Image>>,
+    /// Of the file `image` came from.
+    stamp: Option<Stamp>,
 }
 
 /// Collects the files and decodes the first good one, reporting problems to
 /// stderr. `None` if nothing can be decoded; that has been reported too.
 ///
 /// With `adjacent`, a single file argument stands for its whole folder,
-/// starting at that file.
-pub fn open(args: &[OsString], adjacent: bool) -> Option<Opened> {
+/// starting at that file. Without `load`, for a start in the gallery, nothing
+/// is decoded. A path given twice is listed once.
+pub fn open(args: &[OsString], adjacent: bool, load: bool) -> Option<Opened> {
     let (paths, errors, start) = match args {
         [file] if adjacent && Path::new(file).is_file() => files::collect_adjacent(Path::new(file)),
         _ => {
@@ -67,7 +75,31 @@ pub fn open(args: &[OsString], adjacent: bool) -> Option<Opened> {
     for e in errors {
         errln!("rivvc: {e}");
     }
-    open_paths(paths, start, decode::decode_file)
+    let (paths, start) = unique(paths, start);
+    if load {
+        return open_paths(paths, start, decode::decode_file);
+    }
+    if paths.is_empty() {
+        errln!("rivvc: no image could be decoded");
+        return None;
+    }
+    Some(Opened {
+        bad: vec![false; paths.len()],
+        index: start.min(paths.len() - 1),
+        paths,
+        image: None,
+        stamp: None,
+    })
+}
+
+/// Drops repeated paths, keeping `start` on its file.
+fn unique(paths: Vec<PathBuf>, start: usize) -> (Vec<PathBuf>, usize) {
+    let wanted = paths.get(start).cloned();
+    let mut seen = HashSet::new();
+    let mut paths = paths;
+    paths.retain(|p| seen.insert(p.as_os_str().to_owned()));
+    let start = wanted.and_then(|w| paths.iter().position(|p| *p.as_os_str() == *w.as_os_str()));
+    (paths, start.unwrap_or(0))
 }
 
 fn open_paths(
@@ -78,13 +110,16 @@ fn open_paths(
     let mut bad = vec![false; paths.len()];
     for index in (start..paths.len()).chain(0..start.min(paths.len())) {
         let path = &paths[index];
+        // Taken first, so that a later change is not cached as this.
+        let stamp = Stamp::of(path).ok();
         match decode(path) {
             Ok(image) => {
                 return Some(Opened {
                     paths,
                     bad,
                     index,
-                    image: Arc::new(image),
+                    image: Some(Arc::new(image)),
+                    stamp,
                 });
             }
             Err(e) => report(path, &e),
@@ -113,28 +148,32 @@ pub enum Nav {
 }
 
 /// Where a navigation wants to go, kept so that another file can be chosen if
-/// the wanted one turns out to be broken.
+/// the wanted one turns out to be broken. All are positions in the order.
 #[derive(Clone, Copy)]
 struct Query {
     start: usize,
     forward: bool,
-    /// The files that may be chosen.
+    /// The files that may be chosen are those in `lo..end`.
     lo: usize,
-    hi: usize,
+    end: usize,
 }
 
 impl Query {
-    /// The first good file from `start` on, else the nearest one before it.
-    fn resolve(self, bad: &[bool]) -> Option<usize> {
-        let good = |&i: &usize| !bad[i];
-        let Query { start, lo, hi, .. } = self;
-        if self.forward {
-            let ahead = (start..=hi).find(good);
+    /// The id of the first good file from `start` on, else of the nearest one
+    /// before it.
+    fn resolve(self, ids: &[u64], bad: &[bool]) -> Option<usize> {
+        let good = |&p: &usize| !bad[ids[p] as usize];
+        let end = self.end.min(ids.len());
+        let start = self.start.min(end.checked_sub(1)?);
+        let lo = self.lo;
+        let found = if self.forward {
+            let ahead = (start..end).find(good);
             ahead.or_else(|| (lo..start).rev().find(good))
         } else {
             let ahead = (lo..=start).rev().find(good);
-            ahead.or_else(|| (start + 1..=hi).find(good))
-        }
+            ahead.or_else(|| (start + 1..end).find(good))
+        };
+        found.map(|p| ids[p] as usize)
     }
 }
 
@@ -162,6 +201,7 @@ struct Loaded {
     index: usize,
     data: Vec<u8>,
     dimensions: Option<(u32, u32)>,
+    stamp: Option<Stamp>,
 }
 
 enum Done {
@@ -247,6 +287,7 @@ impl Shared {
         }
         match job {
             Job::Read { index, path } => {
+                let stamp = Stamp::of(&path).ok();
                 let read = guarded(|| {
                     let data = (self.loader.read)(&path)?;
                     let dimensions = (self.loader.dimensions)(&data);
@@ -257,6 +298,7 @@ impl Shared {
                         index,
                         data,
                         dimensions,
+                        stamp,
                     }),
                     Err(e) => Done::Decoded {
                         index,
@@ -284,12 +326,22 @@ impl Shared {
     }
 }
 
+/// Files are told apart by their ids in `order`, which index `paths` and `bad`
+/// and are what everything here is keyed by.
 pub struct Browser {
     paths: Vec<PathBuf>,
     bad: Vec<bool>,
-    /// Dropped from the list; these are `bad` too. Positions stay as they are
-    /// underneath.
-    removed: Vec<bool>,
+    /// The list of files, in the order shown, with the gallery's cursor.
+    order: Model,
+    /// Counts the changes to the list.
+    revision: u64,
+    /// Where the current file was, if it has been removed.
+    gap: usize,
+    /// The gallery is up: nothing is decoded.
+    paused: bool,
+    /// Keys of the files read, and the ids decoded since `take_fresh`.
+    stamps: HashMap<usize, Stamp>,
+    fresh: Vec<usize>,
     current: usize,
     /// The file being decoded for a navigation, and how it was chosen.
     pending: Option<(usize, Query)>,
@@ -338,17 +390,35 @@ impl Browser {
             bad,
             index,
             image,
+            stamp,
         } = opened;
         let mut cache = Cache::new(budget);
-        let sizes = HashMap::from([(index, needed((image.width, image.height)))]);
-        let value = Value {
-            pinned: index,
-            wanted: None,
-            plan: &[],
-        };
-        cache.insert(index, image, value);
+        let mut sizes = HashMap::new();
+        let mut stamps = HashMap::new();
+        let mut fresh = Vec::new();
+        if let Some(image) = image {
+            sizes.insert(index, needed((image.width, image.height)));
+            if let Some(stamp) = stamp {
+                stamps.insert(index, stamp);
+                fresh.push(index);
+            }
+            let value = Value {
+                pinned: index,
+                wanted: None,
+                plan: &[],
+            };
+            cache.insert(index, image, value);
+        }
+        // The paths are unique, so the ids are their indices.
+        let mut order = Model::new(paths.iter().map(|p| p.as_os_str().to_owned()));
+        order.set_cursor(index);
         Ok(Self {
-            removed: vec![false; paths.len()],
+            order,
+            revision: 0,
+            gap: 0,
+            paused: false,
+            stamps,
+            fresh,
             paths,
             bad,
             current: index,
@@ -408,14 +478,59 @@ impl Browser {
         path.file_name().unwrap_or(path.as_os_str())
     }
 
-    /// Index of the image to show, from zero.
+    /// Position of the image to show, from zero.
     pub fn position(&self) -> usize {
-        self.current - self.removed[..self.current].iter().filter(|&&r| r).count()
+        self.position_of(self.current).min(self.count())
+    }
+
+    /// Where `id` is, or where the removed current file was.
+    fn position_of(&self, id: usize) -> usize {
+        self.order.position_of(id as u64).unwrap_or(self.gap)
+    }
+
+    fn listed(&self, id: usize) -> bool {
+        self.order.name(id as u64).is_some()
     }
 
     /// Number of files, including broken ones.
     pub fn count(&self) -> usize {
-        self.removed.iter().filter(|&&r| !r).count()
+        self.order.len()
+    }
+
+    /// The list of files and the gallery's cursor.
+    pub fn order(&self) -> &Model {
+        &self.order
+    }
+
+    /// For the cursor and the marks. Changes to the order itself also need the
+    /// revision moved on.
+    pub fn order_mut(&mut self) -> &mut Model {
+        &mut self.order
+    }
+
+    /// Changes whenever files leave the list.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The path of the file with this id of `order`.
+    pub fn path_of(&self, id: u64) -> Option<&Path> {
+        self.paths.get(id as usize).map(PathBuf::as_path)
+    }
+
+    /// The file could not be decoded.
+    pub fn is_bad(&self, id: u64) -> bool {
+        self.bad.get(id as usize).is_some_and(|&b| b)
+    }
+
+    /// Id of the file of the image to show.
+    pub fn current(&self) -> u64 {
+        self.current as u64
+    }
+
+    /// There is something for `image` to return.
+    pub fn has_image(&self) -> bool {
+        self.cache.get(self.current).is_some()
     }
 
     /// Every file there has been, for `remove`.
@@ -423,38 +538,104 @@ impl Browser {
         &self.paths
     }
 
+    /// The images decoded since the last call that are still in memory, with
+    /// the keys of their files.
+    pub fn take_fresh(&mut self) -> Vec<(u64, Arc<Image>, Stamp)> {
+        let fresh = std::mem::take(&mut self.fresh).into_iter();
+        fresh
+            .filter_map(|id| {
+                let image = self.cache.get(id)?.image.clone();
+                Some((id as u64, image, *self.stamps.get(&id)?))
+            })
+            .collect()
+    }
+
+    /// The image shown is on screen and nothing is being decoded.
+    pub fn is_quiet(&self) -> bool {
+        self.drawn
+            && self.pending.is_none()
+            && self.decoding.is_empty()
+            && self.shrinking.is_empty()
+    }
+
+    /// Stops all decoding and puts the cursor on the file shown, or waited
+    /// for.
+    pub fn enter_gallery(&mut self) {
+        let selected = self
+            .pending
+            .take()
+            .map_or(self.current, |(target, _)| target);
+        self.paused = true;
+        self.drop_queued(|_| false);
+        if let Some(position) = self.order.position_of(selected as u64) {
+            self.order.set_cursor(position);
+        }
+    }
+
+    /// Goes to the file under the cursor. Returns as `navigate` does.
+    pub fn leave_gallery(&mut self) -> bool {
+        self.paused = false;
+        // Preloading waits for the frame.
+        self.drawn = false;
+        match self.order.cursor() {
+            Some(position) => self.navigate(Nav::At(position)),
+            None => false,
+        }
+    }
+
     /// Drops the files at these indices of `paths` from the list. If the one
     /// shown is among them, moves to the next one, or else the previous one;
-    /// with none left it stays. Returns true if the image to show changed at
-    /// once.
+    /// with none left it stays. In the gallery only the list changes. Returns
+    /// true if the image to show changed at once.
     pub fn remove(&mut self, gone: &[usize]) -> bool {
+        let was = self.position_of(self.current);
+        let mut positions = Vec::new();
         for &index in gone {
-            if let (Some(removed), Some(bad)) =
-                (self.removed.get_mut(index), self.bad.get_mut(index))
-            {
-                (*removed, *bad) = (true, true);
+            if let Some(position) = self.order.position_of(index as u64) {
+                positions.push(position);
+                self.bad[index] = true;
             }
         }
+        for &index in gone {
+            if let Some(path) = self.paths.get(index) {
+                self.order.remove(path.as_os_str());
+            }
+        }
+        self.revision += u64::from(!positions.is_empty());
+        // Where a position is now.
+        let shift = |p: usize| p - positions.iter().filter(|&&r| r < p).count();
+        self.gap = shift(was);
+        if let Some((_, query)) = &mut self.pending {
+            query.start = shift(query.start);
+            query.lo = shift(query.lo);
+            query.end = shift(query.end);
+        }
+        if self.paused {
+            return false;
+        }
         match self.pending {
-            Some((target, query)) if self.removed[target] => return self.request(query),
+            Some((target, query)) if !self.listed(target) => return self.request(query),
             Some(_) => return false,
             None => {}
         }
-        if !self.removed[self.current] {
+        if self.listed(self.current) {
             self.schedule();
             return false;
         }
-        let query = self.query(Nav::Next).or_else(|| self.query(Nav::Previous));
-        query.is_some_and(|query| {
-            self.forward = query.forward;
-            self.request(query)
+        let ids = self.order.ids();
+        self.forward = ids.iter().skip(self.gap).any(|&i| !self.bad[i as usize]);
+        self.request(Query {
+            start: self.gap.min(ids.len().saturating_sub(1)),
+            forward: true,
+            lo: 0,
+            end: ids.len(),
         })
     }
 
     /// The image to show is of a removed file and no other is coming: nothing
     /// is left that could be shown.
     pub fn is_gone(&self) -> bool {
-        self.removed[self.current] && self.pending.is_none()
+        !self.listed(self.current) && self.pending.is_none()
     }
 
     /// A navigation is waiting for a decode.
@@ -475,67 +656,58 @@ impl Browser {
 
     /// `None` if there is nothing further in that direction.
     fn query(&self, nav: Nav) -> Option<Query> {
-        let base = self.pending.map_or(self.current, |(target, _)| target);
-        let end = self.paths.len() - 1;
+        let ids = self.order.ids();
+        let end = ids.len();
+        let last = end.checked_sub(1)?;
+        let target = self.pending.map_or(self.current, |(target, _)| target);
+        let base = self.position_of(target).min(last);
+        let at = |start: usize, forward| Query {
+            start,
+            forward,
+            lo: 0,
+            end,
+        };
         let delta = match nav {
             Nav::Next => 1,
             Nav::Previous => -1,
             Nav::Skip(delta) => delta,
             Nav::At(position) => {
-                let mut kept = (0..=end).filter(|&i| !self.removed[i]);
-                let start = kept.nth(position).unwrap_or(end);
-                return Some(Query {
-                    start,
-                    forward: start >= base,
-                    lo: 0,
-                    hi: end,
-                });
+                let start = position.min(last);
+                return Some(at(start, start >= base));
             }
-            Nav::First | Nav::Last => {
-                let forward = nav == Nav::First;
-                return Some(Query {
-                    start: if forward { 0 } else { end },
-                    forward,
-                    lo: 0,
-                    hi: end,
-                });
-            }
+            Nav::First => return Some(at(0, true)),
+            Nav::Last => return Some(at(last, false)),
         };
         let forward = delta > 0;
-        let mut beyond = if forward { base + 1..end + 1 } else { 0..base };
-        if delta == 0 || !beyond.any(|i| !self.bad[i]) {
+        let mut beyond = if forward { base + 1..end } else { 0..base };
+        if delta == 0 || !beyond.any(|p| !self.bad[ids[p] as usize]) {
             return None;
         }
         // Falling back may not go past the image shown, nor the wrong way.
         let near = |a: usize, b: usize| if forward { a.min(b) } else { a.max(b) };
-        let limit = near(base, self.current);
+        let limit = near(base, self.position_of(self.current));
+        let count = delta.unsigned_abs();
         Some(Query {
-            start: self.offset(base, delta),
+            start: if forward {
+                base.saturating_add(count).min(last)
+            } else {
+                base.saturating_sub(count)
+            },
             forward,
             lo: if forward { limit + 1 } else { 0 },
-            hi: if forward { end } else { limit - 1 },
+            end: if forward { end } else { limit },
         })
-    }
-
-    /// `delta` listed files from `base`, or as far as there are any.
-    fn offset(&self, base: usize, delta: isize) -> usize {
-        let kept = |&i: &usize| !self.removed[i];
-        let count = delta.unsigned_abs();
-        let found = if delta > 0 {
-            let ahead = (base + 1..self.paths.len()).filter(kept);
-            ahead.take(count).last()
-        } else {
-            (0..base).rev().filter(kept).take(count).last()
-        };
-        found.unwrap_or(base)
     }
 
     fn request(&mut self, mut query: Query) -> bool {
         // A removed file cannot be stayed on: any other will do.
-        if self.removed[self.current] {
-            (query.lo, query.hi) = (0, self.paths.len() - 1);
+        if !self.listed(self.current) {
+            (query.lo, query.end) = (0, self.order.len());
         }
-        let target = query.resolve(&self.bad).filter(|&t| t != self.current);
+        // The current one need not have been decoded yet.
+        let target = query
+            .resolve(self.order.ids(), &self.bad)
+            .filter(|&t| t != self.current || !self.has_image());
         let Some(target) = target else {
             // Stay. Preloading stopped when the navigation started.
             if self.pending.take().is_some() {
@@ -584,6 +756,9 @@ impl Browser {
             self.decoding.remove(&target);
         }
         self.current = index;
+        if let Some(position) = self.order.position_of(index as u64) {
+            self.order.set_cursor(position);
+        }
         self.pending = None;
         self.drawn = false;
         // What is admitted stays until the next plan is made.
@@ -608,6 +783,10 @@ impl Browser {
             match done {
                 Done::Read(read) => {
                     self.reading.remove(&read.index);
+                    match read.stamp {
+                        Some(stamp) => self.stamps.insert(read.index, stamp),
+                        None => self.stamps.remove(&read.index),
+                    };
                     self.read.push(read);
                 }
                 Done::Decoded { index, result } => changed |= self.decoded(index, result),
@@ -653,6 +832,7 @@ impl Browser {
             index,
             data,
             dimensions,
+            stamp,
         } = read;
         // Without a size the decoder fails before allocating any pixels. The
         // file stays in memory until it has been decoded.
@@ -671,6 +851,7 @@ impl Browser {
                     index,
                     data,
                     dimensions,
+                    stamp,
                 });
             } else {
                 self.decoding.remove(&index);
@@ -733,6 +914,10 @@ impl Browser {
                 };
                 // Dropped here if there is no room for it any more.
                 self.cache.insert(index, image, value);
+                if self.fresh.len() == MAX_FRESH {
+                    self.fresh.remove(0);
+                }
+                self.fresh.push(index);
                 if waited.is_some() {
                     self.show(index);
                 }
@@ -799,7 +984,7 @@ impl Browser {
     /// Replaces the background work by what is useful around the image shown,
     /// as far as it fits in the budget.
     fn schedule(&mut self) {
-        if !self.drawn || self.pending.is_some() {
+        if !self.drawn || self.paused || self.pending.is_some() {
             return;
         }
         let plan = self.make_plan();
@@ -849,9 +1034,12 @@ impl Browser {
     }
 
     fn make_plan(&self) -> Vec<usize> {
+        let ids = self.order.ids();
+        let at = self.position_of(self.current);
+        let id = |&i: &u64| i as usize;
         let good = |&i: &usize| !self.bad[i];
-        let after = (self.current + 1..self.paths.len()).filter(good);
-        let before = (0..self.current).rev().filter(good);
+        let after = ids.iter().skip(at + 1).map(id).filter(good);
+        let before = ids.iter().take(at).rev().map(id).filter(good);
         let (mut ahead, mut behind): (Vec<_>, Vec<_>) = if self.forward {
             (after.take(AHEAD).collect(), before.take(BEHIND).collect())
         } else {

@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
@@ -10,8 +10,8 @@ use rivvc::action::Exec;
 
 use super::{App, Async};
 
-/// Which image the user can see, to keep commands off any other. Images are
-/// told apart by `App::image_serial`; zero is none.
+/// Which image the user can see, to keep commands off any other. Images, and
+/// the cells of the gallery, are told apart by `App::sight_id`; zero is none.
 #[derive(Default)]
 pub(super) struct Sight {
     /// That of the latest frame the compositor has shown.
@@ -124,11 +124,14 @@ impl App {
         let Some(browser) = &self.browser else {
             return;
         };
-        let (pending, gone) = (browser.is_pending(), browser.is_gone());
-        if let Some(why) = refusal(&self.sight, self.image_serial, pending, gone) {
+        let (pending, gone) = (browser.is_pending(), self.is_empty());
+        if let Some(why) = refusal(&self.sight, self.sight_id(), pending, gone) {
             return self.notify(why.into());
         }
-        let file = browser.path().to_path_buf();
+        let file = self.selected().and_then(|id| browser.path_of(id));
+        let Some(file) = file.map(Path::to_path_buf) else {
+            return;
+        };
         if self.running.contains(&file) {
             return;
         }

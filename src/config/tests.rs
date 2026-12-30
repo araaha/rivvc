@@ -29,6 +29,13 @@ size = 128                    # 16 to 1024
 cache_limit = 512             # MB
 memory_limit = 256            # MB
 background = "folder"         # "folder", "nearby", "off"
+[gallery]
+start = false                 # start in the gallery
+selected = "#3c3836"          # behind the image with the cursor
+border = "#ebdbb2"            # around it
+mark = "#fb4934"              # marked images
+placeholder = "#504945"       # thumbnail not there yet
+failed = "#cc241d"            # file that cannot be decoded
 [keys]
 timeout = 1000                # ms for ambiguous sequences
 [keys.viewer]
@@ -48,6 +55,7 @@ fn assert_default_settings(config: &Config) {
     let default = Config::default();
     assert_eq!(config.bar, default.bar);
     assert_eq!(config.thumbnails, default.thumbnails);
+    assert_eq!(config.gallery, default.gallery);
     assert_eq!(config.font, default.font);
     assert_eq!(config.background, default.background);
     assert_eq!(config.scale, default.scale);

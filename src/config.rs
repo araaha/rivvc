@@ -30,6 +30,13 @@
 //! cache_limit = 512             # MB
 //! memory_limit = 256            # MB
 //! background = "folder"         # "folder", "nearby", "off"
+//! [gallery]
+//! start = false                 # start in the gallery
+//! selected = "#3c3836"          # behind the image with the cursor
+//! border = "#ebdbb2"            # around it
+//! mark = "#fb4934"              # marked images
+//! placeholder = "#504945"       # thumbnail not there yet
+//! failed = "#cc241d"            # file that cannot be decoded
 //! [keys]
 //! timeout = 1000                # ms for ambiguous sequences
 //! [keys.viewer]
@@ -80,6 +87,7 @@ const MAX_TIMEOUT: i64 = 600_000;
 pub struct Config {
     pub bar: BarStyle,
     pub thumbnails: Thumbnails,
+    pub gallery: Gallery,
     pub keys: Keymap,
     pub font: Font,
     /// The window background.
@@ -96,6 +104,7 @@ impl Default for Config {
         Self {
             bar: BarStyle::default(),
             thumbnails: Thumbnails::default(),
+            gallery: Gallery::default(),
             keys: Keymap::default(),
             font: Font::default(),
             background: 0xff24_2424,
@@ -123,6 +132,34 @@ impl Default for Viewer {
             memory_limit: 512,
             adjacent: false,
             keep_zoom: false,
+        }
+    }
+}
+
+/// The grid of thumbnails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gallery {
+    /// Start in it instead of the viewer.
+    pub start: bool,
+    /// `None` for the window background.
+    pub background: Option<Color>,
+    pub selected: Color,
+    pub border: Color,
+    pub mark: Color,
+    pub placeholder: Color,
+    pub failed: Color,
+}
+
+impl Default for Gallery {
+    fn default() -> Self {
+        Self {
+            start: false,
+            background: None,
+            selected: 0xff3c_3836,
+            border: 0xffeb_dbb2,
+            mark: 0xfffb_4934,
+            placeholder: 0xff50_4945,
+            failed: 0xffcc_241d,
         }
     }
 }
@@ -259,6 +296,7 @@ impl Config {
                 "font" => w.table(entry, |w, e| self.font.read(e, w)),
                 "bar" => w.table(entry, |w, e| read_bar(&mut self.bar, e, w)),
                 "thumbnails" => w.table(entry, |w, e| self.thumbnails.read(e, w)),
+                "gallery" => w.table(entry, |w, e| self.gallery.read(e, w)),
                 "keys" => w.table(entry, |w, e| read_keys(&mut self.keys, e, w)),
                 _ => w.unknown(entry.pos, value, &entry.key),
             }
@@ -298,6 +336,21 @@ impl Viewer {
             "memory_limit" => set(&mut self.memory_limit, w.limit(entry)),
             "adjacent" => set(&mut self.adjacent, w.boolean(entry)),
             "keep_zoom" => set(&mut self.keep_zoom, w.boolean(entry)),
+            _ => w.unknown(entry.pos, &entry.value, &entry.key),
+        }
+    }
+}
+
+impl Gallery {
+    fn read(&mut self, entry: &Entry, w: &mut Warnings) {
+        match entry.key.as_str() {
+            "start" => set(&mut self.start, w.boolean(entry)),
+            "background" => self.background = w.color(entry).or(self.background),
+            "selected" => set(&mut self.selected, w.color(entry)),
+            "border" => set(&mut self.border, w.color(entry)),
+            "mark" => set(&mut self.mark, w.color(entry)),
+            "placeholder" => set(&mut self.placeholder, w.color(entry)),
+            "failed" => set(&mut self.failed, w.color(entry)),
             _ => w.unknown(entry.pos, &entry.value, &entry.key),
         }
     }

@@ -3,6 +3,8 @@
 //! Everything is in buffer pixels. "Content" coordinates start at the top of
 //! the first row's padding and do not move with scrolling.
 
+pub mod paint;
+
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

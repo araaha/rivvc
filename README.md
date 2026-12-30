@@ -11,11 +11,28 @@ libjpeg-turbo and libwebp with their development files.
 
 ## Usage
 
-    rivvc <file|directory>...
+    rivvc [-g|--gallery] [--] <file|directory>...
 
 Files are shown in the order given; a directory stands for its files in natural
 order. A left click on the left or right third of the window goes back or on,
 the wheel zooms at the pointer and the middle button drags.
+
+## Gallery
+
+`Enter` switches between the viewer and a grid of thumbnails, keeping the image
+selected; `--gallery` or `[gallery] start` begins there. It is used with the
+keyboard only:
+
+| Keys | What they do |
+|---|---|
+| `h` `j` `k` `l`, arrows | move |
+| `Ctrl+j` / `Ctrl+k`, with arrows too | a page down / up |
+| `gg` / `G` | first / last |
+| `=` / `-` (also keypad) | larger / smaller thumbnails |
+| `Enter` | view the image |
+
+Thumbnails are cached in `$XDG_CACHE_HOME/rivvc` (or `~/.cache/rivvc`) and are
+prepared while you look at images; see `[thumbnails]` in the example.
 
 ## Configuration
 

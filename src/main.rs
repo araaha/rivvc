@@ -20,12 +20,12 @@ use crate::trace::trace;
 fn main() -> ExitCode {
     trace::init();
     trace!("main");
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let (args, gallery) = parse(std::env::args_os().skip(1));
     if args.is_empty() {
-        rivvc::errln!("usage: rivvc <file|directory>...");
+        rivvc::errln!("usage: rivvc [-g|--gallery] [--] <file|directory>...");
         return ExitCode::from(2);
     }
-    match run(args) {
+    match run(args, gallery) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::NoImage) => ExitCode::FAILURE,
         Err(e) => {
@@ -35,14 +35,29 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Vec<OsString>) -> Result<(), Error> {
+/// Splits the files from the flags; after `--` there are only files. Returns
+/// whether the gallery was asked for.
+fn parse(args: impl Iterator<Item = OsString>) -> (Vec<OsString>, bool) {
+    let (mut files, mut gallery, mut literal) = (Vec::new(), false, false);
+    for arg in args {
+        match arg.to_str() {
+            Some("-g" | "--gallery") if !literal => gallery = true,
+            Some("--") if !literal => literal = true,
+            _ => files.push(arg),
+        }
+    }
+    (files, gallery)
+}
+
+fn run(args: Vec<OsString>, gallery: bool) -> Result<(), Error> {
     // A small file at most, so read before anything depends on it.
-    let (config, warnings) = Config::load();
+    let (mut config, warnings) = Config::load();
     for warning in warnings {
         rivvc::errln!("rivvc: {warning}");
     }
     trace!("config loaded");
-    let adjacent = config.viewer.adjacent;
+    config.gallery.start |= gallery;
+    let (adjacent, load) = (config.viewer.adjacent, !config.gallery.start);
     // The image is decoded while we talk to the compositor. The thread's end of
     // the pair closes when it is done, which wakes the event loop.
     let (decoded, done) =
@@ -51,7 +66,7 @@ fn run(args: Vec<OsString>) -> Result<(), Error> {
         .name("rivvc-decode".into())
         .spawn(move || {
             let _done = done;
-            let opened = browse::open(&args, adjacent);
+            let opened = browse::open(&args, adjacent, load);
             trace!("decode done");
             opened
         })
@@ -62,4 +77,20 @@ fn run(args: Vec<OsString>) -> Result<(), Error> {
     };
     trace!("wayland connected");
     app::run(conn, config, decoder, decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_end_at_a_double_dash() {
+        let split = |args: &[&str]| parse(args.iter().map(OsString::from));
+        assert_eq!(split(&["a", "-g"]), (vec!["a".into()], true));
+        assert_eq!(
+            split(&["--", "-g", "--"]),
+            (vec!["-g".into(), "--".into()], false)
+        );
+        assert_eq!(split(&["--gallery"]), (Vec::new(), true));
+    }
 }

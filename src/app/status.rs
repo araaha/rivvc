@@ -25,6 +25,9 @@ pub(super) struct BarState {
     /// Buffer pixels per image pixel, as bits.
     scale: u64,
     loading: bool,
+    /// `App::sight_id`.
+    file: u64,
+    marks: usize,
     keys: String,
     message: Option<String>,
 }
@@ -32,7 +35,7 @@ pub(super) struct BarState {
 /// Facts about the file of the image shown.
 #[derive(Clone, Copy, Default)]
 pub(super) struct FileInfo {
-    /// `App::image_serial` they belong to.
+    /// `App::sight_id` of the file they belong to.
     image: u64,
     size: Option<u64>,
     mtime: Option<i64>,
@@ -122,11 +125,14 @@ impl App {
 
     pub(super) fn bar_state(&self) -> Option<BarState> {
         let browser = self.browser.as_ref()?;
+        let cursor = browser.order().cursor().filter(|_| self.gallery.active);
         Some(BarState {
-            index: browser.position(),
+            index: cursor.unwrap_or_else(|| browser.position()),
             count: browser.count(),
             scale: self.view.zoom().to_bits(),
             loading: browser.is_pending(),
+            file: self.sight_id(),
+            marks: browser.order().mark_count(),
             keys: self.engine.pending().to_owned(),
             message: self.message.as_ref().map(|(m, _)| m.clone()),
         })
@@ -152,6 +158,8 @@ impl App {
 
     /// Draws the bar into its part of buffer `index`.
     pub(super) fn draw_bar(&mut self, index: usize, state: &BarState, height: u32, scale: f64) {
+        let gallery = self.gallery.active;
+        let selected = self.selected();
         let style = &self.config.bar;
         let has = |module| {
             [&style.left, &style.center, &style.right]
@@ -163,11 +171,12 @@ impl App {
         else {
             return;
         };
+        let Some(path) = selected.and_then(|id| browser.path_of(id)) else {
+            return;
+        };
         let sniff = has(Module::Format);
-        if self.info.image != self.image_serial
-            && (sniff || has(Module::Filesize) || has(Module::Mtime))
-        {
-            self.info = file_info(self.image_serial, browser.path(), sniff);
+        if self.info.image != state.file && (sniff || has(Module::Filesize) || has(Module::Mtime)) {
+            self.info = file_info(state.file, path, sniff);
         }
         let (w, h) = buffer.size;
         let pixels = buffer.map.pixels_mut();
@@ -182,21 +191,23 @@ impl App {
         }
 
         let format = self.info.format.map(|f| f.to_string());
-        let name = browser.name().to_string_lossy();
-        let path = browser.path().to_string_lossy();
-        let image = browser.image();
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        let name = name.to_string_lossy();
+        let path = path.to_string_lossy();
+        // The gallery has no image whose size and scale could be told.
+        let image = (!gallery).then(|| browser.image());
         let mut data = BarData {
-            mode: "viewer",
+            mode: if gallery { "gallery" } else { "viewer" },
             name: &name,
             path: &path,
             index: state.index,
             count: state.count,
-            dimensions: Some((image.width, image.height)),
-            scale: Some(f64::from_bits(state.scale)),
+            dimensions: image.map(|i| (i.width, i.height)),
+            scale: image.map(|_| f64::from_bits(state.scale)),
             filesize: self.info.size,
             format: format.as_deref(),
             mtime: self.info.mtime,
-            marks: 0,
+            marks: state.marks,
             keys: &state.keys,
             order_modified: false,
             loading: state.loading,
