@@ -1,10 +1,15 @@
 //! Decoding of untrusted image files into premultiplied ARGB.
 
+mod avif;
+mod dl;
 mod exif;
 mod gif;
+mod gzip;
 mod jpeg;
+mod jxl;
 mod png;
 mod sniff;
+mod svg;
 mod webp;
 
 use std::alloc::{Layout, alloc_zeroed};
@@ -15,6 +20,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub use sniff::{Format, sniff};
+pub use svg::SvgDocument;
 
 /// Largest decoded image (800 MB of pixels).
 pub const MAX_PIXELS: usize = 200_000_000;
@@ -40,6 +46,8 @@ pub enum DecodeError {
     OutOfMemory,
     Corrupt(Format, String),
     Unsupported(Format, &'static str),
+    /// The library for this format is missing or unusable.
+    Unavailable(Format, String),
 }
 
 impl fmt::Display for DecodeError {
@@ -52,6 +60,9 @@ impl fmt::Display for DecodeError {
             Self::OutOfMemory => f.write_str("out of memory"),
             Self::Corrupt(format, why) => write!(f, "invalid {format} image: {why}"),
             Self::Unsupported(format, what) => write!(f, "unsupported {format} image: {what}"),
+            Self::Unavailable(format, why) => {
+                write!(f, "{format} is not supported on this system: {why}")
+            }
         }
     }
 }
@@ -79,6 +90,9 @@ pub fn decode_bytes(data: &[u8]) -> Result<Image, DecodeError> {
         Format::Jpeg => jpeg::decode(data),
         Format::Gif => gif::decode(data),
         Format::Webp => webp::decode(data),
+        Format::Svg => svg::decode(data),
+        Format::Avif => avif::decode(data),
+        Format::Jxl => jxl::decode(data),
     }
 }
 
@@ -150,9 +164,23 @@ fn premultiply(pixels: &mut [u32]) -> bool {
     all == 0xff
 }
 
+/// Limits the colour channels of pixels that a file claims to be premultiplied
+/// to their alpha, which the renderer relies on.
+fn clamp_to_alpha(pixels: &mut [u32]) {
+    for p in pixels {
+        let a = *p >> 24;
+        if a != 0xff {
+            let min = |shift: u32| ((*p >> shift) & 0xff).min(a) << shift;
+            *p = a << 24 | min(16) | min(8) | min(0);
+        }
+    }
+}
+
 fn is_opaque(pixels: &[u32]) -> bool {
     pixels.iter().fold(u32::MAX, |a, &p| a & p) >> 24 == 0xff
 }
 
+#[cfg(test)]
+mod system_tests;
 #[cfg(test)]
 mod tests;

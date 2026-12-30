@@ -64,7 +64,7 @@ fn main() {
         let list = Path::new(&list);
         let text = std::fs::read_to_string(list).expect("cannot read list");
         let lines: Vec<&str> = text.lines().collect();
-        let mut times: [Vec<f64>; 4] = Default::default();
+        let mut times: [Vec<f64>; 7] = Default::default();
         let mut failed = 0;
         for path in lines.iter().step_by((lines.len() / SAMPLE).max(1)) {
             let path = Path::new(path);
@@ -79,9 +79,17 @@ fn main() {
             times[format as usize].push(time(|| decode_bytes(&data)));
         }
         println!("-- decode, {} ({failed} failed)", list.display());
-        for (format, t) in [Format::Png, Format::Jpeg, Format::Gif, Format::Webp]
-            .into_iter()
-            .zip(times)
+        for (format, t) in [
+            Format::Png,
+            Format::Jpeg,
+            Format::Gif,
+            Format::Webp,
+            Format::Svg,
+            Format::Avif,
+            Format::Jxl,
+        ]
+        .into_iter()
+        .zip(times)
         {
             report(&format!("decode {format}"), t);
         }
