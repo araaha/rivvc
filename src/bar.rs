@@ -268,6 +268,13 @@ pub fn height(text: &mut TextRenderer, style: &BarStyle, scale: f64) -> u32 {
     text.metrics(px).height + 2 * device(PAD_Y, scale)
 }
 
+/// What [`height`] is likely to give for a font of logical `size` that is still
+/// loading, so that room can be left for the bar. Exact for the default font
+/// at the usual sizes.
+pub fn estimated_height(size: f32, scale: f64) -> u32 {
+    (crate::text::device_px(size, scale) * 9).div_ceil(7) + 2 * device(PAD_Y, scale)
+}
+
 /// Measures the modules and places them in a bar `width` pixels wide, so that
 /// none overlap.
 fn layout<'a>(

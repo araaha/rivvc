@@ -12,6 +12,7 @@ use std::mem::{offset_of, size_of};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::sync::OnceLock;
 
 const FACE_FLAG_KERNING: c_long = 1 << 6;
 const LOAD_RENDER: i32 = 1 << 2;
@@ -139,28 +140,57 @@ const _: () = {
     assert!(size_of::<BitmapSize>() == 32);
 };
 
-#[link(name = "freetype")]
-unsafe extern "C" {
-    fn FT_Init_FreeType(library: *mut *mut c_void) -> c_int;
-    fn FT_Done_FreeType(library: *mut c_void) -> c_int;
-    fn FT_New_Face(
-        library: *mut c_void,
-        path: *const c_char,
-        index: c_long,
-        face: *mut *mut FaceRec,
-    ) -> c_int;
-    fn FT_Done_Face(face: *mut FaceRec) -> c_int;
-    fn FT_Set_Pixel_Sizes(face: *mut FaceRec, width: c_uint, height: c_uint) -> c_int;
-    fn FT_Select_Size(face: *mut FaceRec, strike: c_int) -> c_int;
-    fn FT_Get_Char_Index(face: *mut FaceRec, code: libc::c_ulong) -> c_uint;
-    fn FT_Load_Glyph(face: *mut FaceRec, glyph: c_uint, flags: i32) -> c_int;
-    fn FT_Get_Kerning(
-        face: *mut FaceRec,
-        left: c_uint,
-        right: c_uint,
-        mode: c_uint,
-        kerning: *mut Vector,
-    ) -> c_int;
+/// FreeType, loaded when a font is first opened: linking it would slow every
+/// start by the time it takes to map it and its dependencies.
+pub(super) struct Api {
+    init: unsafe extern "C" fn(*mut *mut c_void) -> c_int,
+    done: unsafe extern "C" fn(*mut c_void) -> c_int,
+    new_face: unsafe extern "C" fn(*mut c_void, *const c_char, c_long, *mut *mut FaceRec) -> c_int,
+    done_face: unsafe extern "C" fn(*mut FaceRec) -> c_int,
+    set_pixel_sizes: unsafe extern "C" fn(*mut FaceRec, c_uint, c_uint) -> c_int,
+    select_size: unsafe extern "C" fn(*mut FaceRec, c_int) -> c_int,
+    get_char_index: unsafe extern "C" fn(*mut FaceRec, libc::c_ulong) -> c_uint,
+    load_glyph: unsafe extern "C" fn(*mut FaceRec, c_uint, i32) -> c_int,
+    get_kerning: unsafe extern "C" fn(*mut FaceRec, c_uint, c_uint, c_uint, *mut Vector) -> c_int,
+}
+
+impl Api {
+    // Each transmute takes its type from the field it fills.
+    #[allow(clippy::missing_transmute_annotations)]
+    fn load() -> Result<Self, &'static str> {
+        // SAFETY: the name is NUL-terminated. The library stays loaded.
+        let lib = unsafe { libc::dlopen(c"libfreetype.so.6".as_ptr(), libc::RTLD_NOW) };
+        if lib.is_null() {
+            return Err("cannot load libfreetype.so.6");
+        }
+        macro_rules! sym {
+            ($name:literal) => {{
+                // SAFETY: `lib` is loaded and the name NUL-terminated.
+                let p = unsafe { libc::dlsym(lib, $name.as_ptr()) };
+                if p.is_null() {
+                    return Err("libfreetype lacks a symbol");
+                }
+                // SAFETY: the field's type is the C prototype of this symbol.
+                unsafe { std::mem::transmute::<*mut c_void, _>(p) }
+            }};
+        }
+        Ok(Self {
+            init: sym!(c"FT_Init_FreeType"),
+            done: sym!(c"FT_Done_FreeType"),
+            new_face: sym!(c"FT_New_Face"),
+            done_face: sym!(c"FT_Done_Face"),
+            set_pixel_sizes: sym!(c"FT_Set_Pixel_Sizes"),
+            select_size: sym!(c"FT_Select_Size"),
+            get_char_index: sym!(c"FT_Get_Char_Index"),
+            load_glyph: sym!(c"FT_Load_Glyph"),
+            get_kerning: sym!(c"FT_Get_Kerning"),
+        })
+    }
+
+    pub fn get() -> Result<&'static Self, &'static str> {
+        static API: OnceLock<Result<Api, &'static str>> = OnceLock::new();
+        API.get_or_init(Self::load).as_ref().map_err(|&why| why)
+    }
 }
 
 /// A rendered glyph. Lengths without a unit are pixels.
@@ -187,6 +217,7 @@ pub(super) struct SizeInfo {
 
 /// One face and the library instance that owns it.
 pub(super) struct Face {
+    api: &'static Api,
     library: NonNull<c_void>,
     face: NonNull<FaceRec>,
 }
@@ -197,22 +228,22 @@ unsafe impl Send for Face {}
 
 impl Face {
     /// The error is FreeType's code.
-    pub fn open(path: &Path, index: i32) -> Result<Self, i32> {
+    pub fn open(api: &'static Api, path: &Path, index: i32) -> Result<Self, i32> {
         // FT_Err_Cannot_Open_Resource
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| 1)?;
         let mut library = ptr::null_mut();
         // SAFETY: `library` is a valid place for the result.
-        let error = unsafe { FT_Init_FreeType(&mut library) };
+        let error = unsafe { (api.init)(&mut library) };
         let library = NonNull::new(library).filter(|_| error == 0).ok_or(error)?;
         let mut face = ptr::null_mut();
         // SAFETY: the library is live and the path NUL-terminated.
         let error =
-            unsafe { FT_New_Face(library.as_ptr(), path.as_ptr(), index.into(), &mut face) };
+            unsafe { (api.new_face)(library.as_ptr(), path.as_ptr(), index.into(), &mut face) };
         match NonNull::new(face).filter(|_| error == 0) {
-            Some(face) => Ok(Self { library, face }),
+            Some(face) => Ok(Self { api, library, face }),
             None => {
                 // SAFETY: the library is live and nothing else refers to it.
-                unsafe { FT_Done_FreeType(library.as_ptr()) };
+                unsafe { (api.done)(library.as_ptr()) };
                 Err(error)
             }
         }
@@ -228,7 +259,7 @@ impl Face {
     pub fn set_size(&mut self, px: u32) -> Result<(), i32> {
         let face = self.face.as_ptr();
         // SAFETY: the face is live.
-        let error = unsafe { FT_Set_Pixel_Sizes(face, 0, px) };
+        let error = unsafe { (self.api.set_pixel_sizes)(face, 0, px) };
         if error == 0 {
             return Ok(());
         }
@@ -243,7 +274,7 @@ impl Face {
             .min_by_key(|&i| i64::from(sizes[i].height).abs_diff(px.into()))
             .unwrap_or(0);
         // SAFETY: the face is live and `best` is in range.
-        match unsafe { FT_Select_Size(face, best as c_int) } {
+        match unsafe { (self.api.select_size)(face, best as c_int) } {
             0 => Ok(()),
             error => Err(error),
         }
@@ -264,9 +295,9 @@ impl Face {
     pub fn render(&mut self, c: char) -> Option<Glyph> {
         let face = self.face.as_ptr();
         // SAFETY: the face is live; any code point and glyph index is allowed.
-        let index = unsafe { FT_Get_Char_Index(face, u32::from(c).into()) };
+        let index = unsafe { (self.api.get_char_index)(face, u32::from(c).into()) };
         // SAFETY: as above.
-        if unsafe { FT_Load_Glyph(face, index, LOAD_RENDER | LOAD_TARGET_LIGHT) } != 0 {
+        if unsafe { (self.api.load_glyph)(face, index, LOAD_RENDER | LOAD_TARGET_LIGHT) } != 0 {
             return None;
         }
         // SAFETY: `glyph` is null or the face's slot, filled by the load above.
@@ -291,8 +322,10 @@ impl Face {
         }
         let mut delta = Vector { x: 0, y: 0 };
         // SAFETY: the face is live and `delta` a valid place for the result.
+        let face = self.face.as_ptr();
+        // SAFETY: as above.
         let error =
-            unsafe { FT_Get_Kerning(self.face.as_ptr(), left, right, KERNING_DEFAULT, &mut delta) };
+            unsafe { (self.api.get_kerning)(face, left, right, KERNING_DEFAULT, &mut delta) };
         if error != 0 {
             return 0;
         }
@@ -304,8 +337,8 @@ impl Drop for Face {
     fn drop(&mut self) {
         // SAFETY: both are live and released once, the face first.
         unsafe {
-            FT_Done_Face(self.face.as_ptr());
-            FT_Done_FreeType(self.library.as_ptr());
+            (self.api.done_face)(self.face.as_ptr());
+            (self.api.done)(self.library.as_ptr());
         }
     }
 }

@@ -68,12 +68,16 @@ impl App {
         let loader = thread::Builder::new()
             .name("rivvc-font".into())
             .spawn(move || {
-                let loaded = TextRenderer::new(&font.family, font.size);
+                let mut loaded = TextRenderer::new(&font.family, font.size);
+                if let Ok(text) = &mut loaded {
+                    text.prewarm();
+                }
                 trace!("font loaded");
                 sender.send(Async::Font(loaded.map(Box::new)));
             });
-        if let Err(e) = loader {
-            eprintln!("rivvc: cannot start a thread: {e}");
+        match loader {
+            Ok(_) => self.font_pending = true,
+            Err(e) => eprintln!("rivvc: cannot start a thread: {e}"),
         }
     }
 
@@ -105,12 +109,14 @@ impl App {
     }
 
     /// Height of the bar in a buffer `height` high with this output scale; zero
-    /// without a bar, or if it would leave no room for the image.
+    /// without a bar, or if it would leave no room for the image. An estimate
+    /// while the font is loading.
     pub(super) fn bar_height(&mut self, height: u32, scale: f64) -> u32 {
-        let bar = self
-            .text
-            .as_mut()
-            .map_or(0, |text| bar::height(text, &self.config.bar, scale));
+        let bar = match &mut self.text {
+            Some(text) => bar::height(text, &self.config.bar, scale),
+            None if self.font_pending => bar::estimated_height(self.config.font.size, scale),
+            None => 0,
+        };
         if bar < height { bar } else { 0 }
     }
 

@@ -295,6 +295,8 @@ struct App {
     /// The bar's font, once loaded.
     text: Option<Box<TextRenderer>>,
     font_asked: bool,
+    /// The font was asked for and has not arrived.
+    font_pending: bool,
     /// Shown in the bar until the time.
     message: Option<(String, Instant)>,
     info: status::FileInfo,
@@ -356,6 +358,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         wake,
         text: None,
         font_asked: false,
+        font_pending: false,
         message: None,
         info: status::FileInfo::default(),
     };
@@ -487,13 +490,17 @@ impl App {
             match result {
                 Async::Ran(ran) => self.ran(ran),
                 Async::Font(Ok(text)) => {
+                    self.font_pending = false;
                     if text.is_fallback() {
                         let family = &self.config.font.family;
                         eprintln!("rivvc: no font {family:?}, using another");
                     }
                     self.text = Some(text);
                 }
-                Async::Font(Err(e)) => eprintln!("rivvc: no status bar: {e}"),
+                Async::Font(Err(e)) => {
+                    self.font_pending = false;
+                    eprintln!("rivvc: no status bar: {e}");
+                }
             }
         }
     }
@@ -917,7 +924,12 @@ impl App {
                 },
                 rough,
             },
-            bar: if bar > 0 { self.bar_state() } else { None },
+            // Until the font arrives, the bar's place is left blank.
+            bar: if bar > 0 && self.text.is_some() {
+                self.bar_state()
+            } else {
+                None
+            },
         };
         if self.shown.as_ref() == Some(&next) {
             if self.ack.is_some() {
@@ -960,6 +972,11 @@ impl App {
                 "render end {w}x{area}, {:.3} ms",
                 (trace::now() - start) as f64 / 1e6
             );
+        }
+        if next.bar.is_none() && bar > 0 {
+            let from = if picture.top == 0 { area } else { 0 };
+            let (from, rows) = (from as usize * w as usize, bar as usize * w as usize);
+            buffer.map.pixels_mut()[from..from + rows].fill(self.config.background | 0xff00_0000);
         }
         // The compositor already has this picture: only the bar differs.
         let bar_only = self.shown.as_ref().is_some_and(|s| s.picture == picture);

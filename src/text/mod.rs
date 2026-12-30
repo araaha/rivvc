@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
-use freetype::{Face, Glyph};
+use freetype::{Api, Face, Glyph};
 
 pub const DEFAULT_FAMILY: &str = "MesloLGS NF";
 /// In logical pixels.
@@ -249,7 +249,8 @@ impl TextRenderer {
         if !path.is_file() {
             return Err(fail(CANNOT_OPEN));
         }
-        let face = Face::open(path, index).map_err(fail)?;
+        let api = Api::get().map_err(Error::Lookup)?;
+        let face = Face::open(api, path, index).map_err(fail)?;
         let size = if size.is_finite() && size > 0.0 {
             size
         } else {
@@ -277,9 +278,19 @@ impl TextRenderer {
 
     /// The pixel size on a display of this scale.
     pub fn px(&self, scale: f64) -> u32 {
-        let px = (f64::from(self.size) * scale).round();
-        // A NaN scale ends up as 1 too.
-        (px as u32).clamp(1, MAX_PX)
+        device_px(self.size, scale)
+    }
+
+    /// Renders ASCII at the common scales ahead of time. A face's first glyph
+    /// is by far the slowest, whatever its size.
+    pub fn prewarm(&mut self) {
+        for scale in [1.0, 2.0] {
+            let px = self.px(scale);
+            self.metrics(px);
+            for c in (' '..='~').chain([ELLIPSIS]) {
+                self.load(c, px);
+            }
+        }
     }
 
     fn set_px(&mut self, px: u32) -> bool {
@@ -438,6 +449,13 @@ impl TextRenderer {
             prev = Some(index);
         }
     }
+}
+
+/// The pixel size of a logical `size` on a display of this scale.
+pub(crate) fn device_px(size: f32, scale: f64) -> u32 {
+    let px = (f64::from(size) * scale).round();
+    // A NaN scale ends up as 1 too.
+    (px as u32).clamp(1, MAX_PX)
 }
 
 /// Rounds a pen position in 1/64 pixel up to whole pixels.
