@@ -2,6 +2,7 @@
 
 pub mod action;
 pub mod bar;
+pub mod config;
 pub mod decode;
 pub mod files;
 pub mod keymap;
