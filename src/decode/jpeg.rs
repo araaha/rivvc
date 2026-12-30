@@ -18,6 +18,14 @@ const CS_YCCK: c_int = 4;
 const ERR_WARNING: c_int = 0;
 /// Its alpha is zero, so BGRA output can never produce it.
 const UNWRITTEN: u32 = 0x00ba_dbad;
+/// TurboJPEG's downscaling factors (num, denom), smallest first.
+const SCALES: [(u32, u32); 7] = [(1, 8), (1, 4), (3, 8), (1, 2), (5, 8), (3, 4), (7, 8)];
+
+#[repr(C)]
+struct ScalingFactor {
+    num: c_int,
+    denom: c_int,
+}
 
 #[link(name = "turbojpeg")]
 unsafe extern "C" {
@@ -27,6 +35,7 @@ unsafe extern "C" {
     fn tj3Get(handle: *mut c_void, param: c_int) -> c_int;
     fn tj3GetErrorStr(handle: *mut c_void) -> *const c_char;
     fn tj3GetErrorCode(handle: *mut c_void) -> c_int;
+    fn tj3SetScalingFactor(handle: *mut c_void, factor: ScalingFactor) -> c_int;
     fn tj3DecompressHeader(handle: *mut c_void, buf: *const u8, size: usize) -> c_int;
     fn tj3Decompress8(
         handle: *mut c_void,
@@ -67,7 +76,7 @@ impl Handle {
     }
 }
 
-pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+pub(super) fn decode(data: &[u8], min_long_side: Option<u32>) -> Result<Image, DecodeError> {
     // SAFETY: no preconditions.
     let handle = unsafe { tj3Init(INIT_DECOMPRESS) };
     if handle.is_null() {
@@ -91,13 +100,31 @@ pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
     if width <= 0 || height <= 0 {
         return Err(DecodeError::Corrupt(Format::Jpeg, "no image".into()));
     }
-    let (width, height) = (width as u32, height as u32);
-    let len = pixel_count(Format::Jpeg, width, height)?;
+    let (mut width, mut height) = (width as u32, height as u32);
+    let mut len = pixel_count(Format::Jpeg, width, height)?;
     if precision > 8 {
         return Err(DecodeError::Unsupported(Format::Jpeg, "more than 8 bits"));
     }
     // TurboJPEG converts gray and YCbCr to BGRA itself, but not CMYK.
     let cmyk = matches!(colorspace, CS_CMYK | CS_YCCK);
+    // TurboJPEG's TJSCALED: rounds up.
+    let scaled = |side: u32, (num, denom): (u32, u32)| (side * num).div_ceil(denom);
+    let scale = min_long_side.and_then(|min| {
+        let long = width.max(height);
+        SCALES.into_iter().find(|&s| scaled(long, s) >= min)
+    });
+    if let Some(s) = scale {
+        let factor = ScalingFactor {
+            num: s.0 as c_int,
+            denom: s.1 as c_int,
+        };
+        // SAFETY: valid handle. It refuses lossless images, which then decode
+        // in full.
+        if unsafe { tj3SetScalingFactor(handle.0, factor) } == 0 {
+            (width, height) = (scaled(width, s), scaled(height, s));
+            len = width as usize * height as usize;
+        }
+    }
     let mut pixels = zeroed(len)?;
     // Still there afterwards if decoding stopped before the last row.
     pixels[len - 1] = UNWRITTEN;
@@ -127,7 +154,8 @@ pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
         pixels,
         opaque: true,
     };
-    exif::orient(image, exif::orientation(data))
+    // Thumbnail workers must not compete with rendering for its threads.
+    exif::orient(image, exif::orientation(data), min_long_side.is_none())
 }
 
 /// Naive CMYK conversion. Adobe applications store the values inverted.

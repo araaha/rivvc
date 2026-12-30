@@ -76,9 +76,18 @@ pub fn decode_file(path: &Path) -> Result<Image, DecodeError> {
 pub fn decode_bytes(data: &[u8]) -> Result<Image, DecodeError> {
     match sniff(data).ok_or(DecodeError::UnknownFormat)? {
         Format::Png => png::decode(data),
-        Format::Jpeg => jpeg::decode(data),
+        Format::Jpeg => jpeg::decode(data, None),
         Format::Gif => gif::decode(data),
         Format::Webp => webp::decode(data),
+    }
+}
+
+/// [`decode_bytes`] for thumbnails: a JPEG is decoded at the smallest scale
+/// whose longer side is still at least `min_long_side`.
+pub fn decode_bytes_thumb(data: &[u8], min_long_side: u32) -> Result<Image, DecodeError> {
+    match sniff(data) {
+        Some(Format::Jpeg) => jpeg::decode(data, Some(min_long_side)),
+        _ => decode_bytes(data),
     }
 }
 

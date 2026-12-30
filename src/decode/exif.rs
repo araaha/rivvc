@@ -75,8 +75,9 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u16> {
     None
 }
 
-/// Rotates and mirrors the stored image so that it is upright.
-pub(super) fn orient(image: Image, orientation: u8) -> Result<Image, DecodeError> {
+/// Rotates and mirrors the stored image so that it is upright. `parallel`
+/// allows the render threads to be used for large images.
+pub(super) fn orient(image: Image, orientation: u8, parallel: bool) -> Result<Image, DecodeError> {
     if !(2..=8).contains(&orientation) {
         return Ok(image);
     }
@@ -99,7 +100,8 @@ pub(super) fn orient(image: Image, orientation: u8) -> Result<Image, DecodeError
     let src = &image.pixels;
     let mut pixels = zeroed(src.len())?;
     let out_w = width as usize;
-    par::for_rows(&mut pixels, out_w, src.len() > 1 << 18, |rows, band| {
+    let parallel = parallel && src.len() > 1 << 18;
+    par::for_rows(&mut pixels, out_w, parallel, |rows, band| {
         // In tiles, because a rotation walks the source column by column.
         const TILE: usize = 32;
         for y0 in (0..rows.len()).step_by(TILE) {

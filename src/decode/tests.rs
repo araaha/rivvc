@@ -280,7 +280,7 @@ fn all_orientations() {
             pixels: (0..6).collect(),
             opaque: true,
         };
-        let out = exif::orient(image, o).unwrap();
+        let out = exif::orient(image, o, true).unwrap();
         let size = if o >= 5 { (2, 3) } else { (3, 2) };
         assert_eq!((out.width, out.height), size, "orientation {o}");
         assert_eq!(out.pixels, want, "orientation {o}");
