@@ -609,7 +609,6 @@ fn slow_rename_read_concurrently_still_adds_up() {
 }
 
 #[test]
-#[ignore = "watcher: after 500 ms, files parked at hidden names are reported removed, later added"]
 fn paused_rename_is_reported_as_renames() {
     for (what, call) in stops(40) {
         let (f, done, mut w, batches) = paused(40, call, true);
@@ -619,7 +618,6 @@ fn paused_rename_is_reported_as_renames() {
 }
 
 #[test]
-#[ignore = "watcher: after 500 ms, files parked at hidden names are reported removed, later added"]
 fn crawling_rename_is_reported_as_renames() {
     let (f, done, mut w, batches) = crawling(300, true);
     assert_plain(&f, &done, &batches, &mut w);
@@ -756,7 +754,6 @@ fn late_roll_back_still_adds_up() {
 }
 
 #[test]
-#[ignore = "watcher: files left hidden by a crash are reported removed, added again by recovery"]
 fn late_roll_back_is_not_reported_as_removal() {
     for (what, call) in stops(40) {
         let (f, mut w, batches) = late_recovery(40, call);

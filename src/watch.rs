@@ -38,9 +38,13 @@ use std::time::{Duration, Instant};
 const QUIET: Duration = Duration::from_millis(40);
 /// Silence required while the second half of a move is missing.
 const UNPAIRED: Duration = Duration::from_millis(100);
-/// Longest a change is held back, and the silence required while a known file
-/// is parked at a hidden name.
+/// Longest a change is held back.
 const MAX_LATENCY: Duration = Duration::from_millis(500);
+/// While known files are parked at hidden names, as in the middle of a bulk
+/// rename, flushing would report them removed and lose track of them. So the
+/// silence required is longer, and so is the longest wait.
+const PARKED_QUIET: Duration = Duration::from_secs(2);
+const PARKED_LATENCY: Duration = Duration::from_secs(10);
 /// Interval between checks of unready files, and how long an empty one without
 /// writers must stay unchanged.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -463,13 +467,13 @@ impl Watcher {
             return Ok(None);
         };
         let wait = if self.parked > 0 {
-            MAX_LATENCY
+            PARKED_QUIET
         } else if !self.moving.is_empty() {
             UNPAIRED
         } else {
             QUIET
         };
-        let deadline = (first + MAX_LATENCY).min(last + wait);
+        let deadline = (first + self.latency()).min(last + wait);
         let now = Instant::now();
         if now < deadline && !self.immediate && !self.gone {
             self.arm(deadline - now)?;
@@ -482,7 +486,7 @@ impl Watcher {
         // Events that arrive while stat'ing make the results doubtful.
         self.refresh();
         if self.drain()? > 0 && !self.gone {
-            if Instant::now() < first + MAX_LATENCY && !self.immediate {
+            if Instant::now() < first + self.latency() && !self.immediate {
                 self.arm(QUIET)?;
                 return Ok(None);
             }
@@ -503,6 +507,15 @@ impl Watcher {
             self.disarm()?;
         }
         Ok((!changes.is_empty()).then_some(changes))
+    }
+
+    /// Longest the pending changes may be held back.
+    fn latency(&self) -> Duration {
+        if self.parked > 0 {
+            PARKED_LATENCY
+        } else {
+            MAX_LATENCY
+        }
     }
 
     /// Makes up for lost events, to be retried later on failure.
