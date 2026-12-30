@@ -4,9 +4,11 @@ mod exec;
 mod seat;
 mod status;
 
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -270,6 +272,9 @@ struct App {
     buffers: Vec<Buffer>,
     frame: Option<u32>,
     shown: Option<Shown>,
+    sight: exec::Sight,
+    /// Files a command is running on.
+    running: HashSet<PathBuf>,
 
     keymap: Option<(OwnedFd, u32)>,
     xkb: Option<xkb::Keyboard>,
@@ -342,6 +347,8 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         buffers: Vec::new(),
         frame: None,
         shown: None,
+        sight: exec::Sight::default(),
+        running: HashSet::new(),
         keymap: None,
         xkb: None,
         modifiers: xkb::Modifiers::default(),
@@ -493,13 +500,13 @@ impl App {
                     self.font_pending = false;
                     if text.is_fallback() {
                         let family = &self.config.font.family;
-                        eprintln!("rivvc: no font {family:?}, using another");
+                        rivvc::errln!("rivvc: no font {family:?}, using another");
                     }
                     self.text = Some(text);
                 }
                 Async::Font(Err(e)) => {
                     self.font_pending = false;
-                    eprintln!("rivvc: no status bar: {e}");
+                    rivvc::errln!("rivvc: no status bar: {e}");
                 }
             }
         }
@@ -576,6 +583,9 @@ impl App {
                     self.create_window()?;
                 } else if self.frame == Some(object) {
                     self.frame = None;
+                    if let Some(shown) = &self.shown {
+                        self.sight.presented(shown.picture.image);
+                    }
                 }
                 // The server destroys callbacks; delete_id follows.
                 self.objects.destroy(object);

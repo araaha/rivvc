@@ -22,14 +22,14 @@ fn main() -> ExitCode {
     trace!("main");
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: rivvc <file|directory>...");
+        rivvc::errln!("usage: rivvc <file|directory>...");
         return ExitCode::from(2);
     }
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::NoImage) => ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("rivvc: {e}");
+            rivvc::errln!("rivvc: {e}");
             ExitCode::FAILURE
         }
     }
@@ -39,7 +39,7 @@ fn run(args: Vec<OsString>) -> Result<(), Error> {
     // A small file at most, so read before anything depends on it.
     let (config, warnings) = Config::load();
     for warning in warnings {
-        eprintln!("rivvc: {warning}");
+        rivvc::errln!("rivvc: {warning}");
     }
     trace!("config loaded");
     let adjacent = config.viewer.adjacent;

@@ -198,6 +198,7 @@ impl App {
         }
         let now = Instant::now();
         self.message = None;
+        self.sight.key(!self.engine.pending().is_empty());
         let matches = self
             .engine
             .feed(&self.config.keys, Mode::Viewer, input, now);
@@ -455,11 +456,11 @@ impl App {
         };
         match map {
             Ok(map) => self.xkb = xkb::Keyboard::new(map.bytes()),
-            Err(e) => eprintln!("rivvc: cannot map the keymap: {e}"),
+            Err(e) => rivvc::errln!("rivvc: cannot map the keymap: {e}"),
         }
         match &mut self.xkb {
             Some(k) => k.update(self.modifiers),
-            None => eprintln!("rivvc: no usable keymap, keys will not work"),
+            None => rivvc::errln!("rivvc: no usable keymap, keys will not work"),
         }
     }
 }

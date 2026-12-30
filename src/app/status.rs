@@ -77,7 +77,7 @@ impl App {
             });
         match loader {
             Ok(_) => self.font_pending = true,
-            Err(e) => eprintln!("rivvc: cannot start a thread: {e}"),
+            Err(e) => rivvc::errln!("rivvc: cannot start a thread: {e}"),
         }
     }
 
@@ -90,7 +90,7 @@ impl App {
 
     /// Failures are told to the user.
     pub(super) fn notify(&mut self, message: String) {
-        eprintln!("rivvc: {message}");
+        rivvc::errln!("rivvc: {message}");
         self.show_message(message);
     }
 

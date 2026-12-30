@@ -65,7 +65,7 @@ pub fn open(args: &[OsString], adjacent: bool) -> Option<Opened> {
         }
     };
     for e in errors {
-        eprintln!("rivvc: {e}");
+        errln!("rivvc: {e}");
     }
     open_paths(paths, start, decode::decode_file)
 }
@@ -91,12 +91,12 @@ fn open_paths(
         }
         bad[index] = true;
     }
-    eprintln!("rivvc: no image could be decoded");
+    errln!("rivvc: no image could be decoded");
     None
 }
 
 fn report(path: &Path, e: &DecodeError) {
-    eprintln!("rivvc: {}: {e}", path.display());
+    errln!("rivvc: {}: {e}", path.display());
 }
 
 /// A move through the list. Nothing wraps around.
@@ -389,10 +389,12 @@ impl Browser {
         self.cache.get(self.current)?.levels.as_ref()
     }
 
-    /// The levels of the image to show are being made.
+    /// The levels of the image to show are being made, or may be once the
+    /// navigation that put them off is over.
     pub fn levels_coming(&self) -> bool {
         let large = levels_bytes(self.image().pixels.len()) > 0;
-        large && self.shrinking.contains(&self.current) && self.levels().is_none()
+        let coming = self.pending.is_some() || self.shrinking.contains(&self.current);
+        large && coming && self.levels().is_none()
     }
 
     /// Path of the image to show.
@@ -522,7 +524,11 @@ impl Browser {
         found.unwrap_or(base)
     }
 
-    fn request(&mut self, query: Query) -> bool {
+    fn request(&mut self, mut query: Query) -> bool {
+        // A removed file cannot be stayed on: any other will do.
+        if self.removed[self.current] {
+            (query.lo, query.hi) = (0, self.paths.len() - 1);
+        }
         let target = query.resolve(&self.bad).filter(|&t| t != self.current);
         let Some(target) = target else {
             // Stay. Preloading stopped when the navigation started.
@@ -867,7 +873,7 @@ impl Browser {
                 .name("rivvc-loader".into())
                 .spawn(move || shared.worker());
             if let Err(e) = spawned {
-                eprintln!("rivvc: cannot start a thread: {e}");
+                errln!("rivvc: cannot start a thread: {e}");
                 break;
             }
             state.threads += 1;

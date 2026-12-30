@@ -292,6 +292,8 @@ mod tests {
         assert!(b.fill().unwrap());
         assert!(b.next_event(|_| true).unwrap().unwrap().fd.is_some());
         // A truncated message followed by the end of the stream.
+        // A test forking meanwhile may hold a copy of the socket for a moment.
+        a.sock.shutdown(std::net::Shutdown::Both).unwrap();
         drop((a, fd));
         assert!(!b.fill().unwrap());
         assert!(b.next_event(|_| false).unwrap().is_none());

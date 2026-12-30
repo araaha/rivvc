@@ -1,5 +1,14 @@
 //! Image pipeline of rivvc: file collection, decoding and rendering.
 
+/// `eprintln!` that does not panic if stderr is gone.
+#[macro_export]
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub mod action;
 pub mod bar;
 pub mod browse;

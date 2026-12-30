@@ -483,3 +483,21 @@ fn removed_files_leave_the_list() {
     f.browser.remove(&[1, 3, 4]);
     assert_eq!(shows(&mut f, Some(Nav::Next)), (4, 0, 0));
 }
+
+#[test]
+fn a_removed_file_followed_by_broken_ones_gives_way_to_an_earlier_one() {
+    // With and without a navigation waiting when the file goes.
+    for pending in [false, true] {
+        let mut f = fixture(3, &[2], ROOMY, 1);
+        assert_eq!(f.go(Nav::Next), 1);
+        if pending {
+            f.browser.navigate(Nav::Next);
+            assert!(f.browser.is_pending());
+        }
+        f.browser.remove(&[1]);
+        while f.browser.is_pending() {
+            f.wait();
+        }
+        assert_eq!(f.browser.image().pixels[0], 0, "pending: {pending}");
+    }
+}
