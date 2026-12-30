@@ -112,7 +112,9 @@ impl Case {
             Recovery::Clean => assert!(now == self.before || now == self.after, "{context}"),
             Recovery::Missing(files) => panic!("{context}: {files:?} not found"),
             Recovery::RolledBack => assert_eq!(now, self.before, "{context}"),
-            Recovery::Completed(m) => {
+            Recovery::Moved { moved, .. } => panic!("{context}: {moved:?} moved"),
+            Recovery::Completed(m, missing) => {
+                assert!(missing.is_empty(), "{context}: {missing:?}");
                 assert_eq!(now, self.after, "{context}");
                 assert_eq!(m, self.mapping, "{context}");
             }
@@ -382,7 +384,7 @@ fn files_of_others_are_never_replaced() {
         journal::NAME.as_bytes(),
     ];
     let total = run(Plan::default(), || small().rename()).1;
-    let mut blocked = 0;
+    let mut aside = 0;
     for victim in victims {
         for fail_at in [None].into_iter().chain((1..=total).map(Some)) {
             for m in 1.. {
@@ -424,8 +426,19 @@ fn files_of_others_are_never_replaced() {
                 let stranger = ('f', b"stranger".to_vec(), ino);
                 assert_eq!(now.get(&name), Some(&stranger), "{context}");
                 let result = result.unwrap();
+                if let Err(Error::Missing { files, moved, .. }) = &result
+                    && !moved.is_empty()
+                {
+                    aside += 1;
+                    assert!(files.is_empty(), "{context}");
+                    for r in moved {
+                        assert_eq!(now[&r.to], case.before[&r.from], "{context}");
+                    }
+                    assert!(!now.contains_key(OsStr::new(journal::NAME)), "{context}");
+                    assert!(!now.keys().any(is_temp_name), "{context}");
+                    continue;
+                }
                 if let Err(Error::Incomplete { files, .. }) = &result {
-                    blocked += 1;
                     assert!(now.contains_key(OsStr::new(journal::NAME)), "{context}");
                     for s in files {
                         let at = s.now.as_ref().expect("reported as missing");
@@ -436,13 +449,29 @@ fn files_of_others_are_never_replaced() {
                 fs::remove_file(case.dir.path(&name)).unwrap();
                 if result.is_ok() {
                     assert_eq!(case.dir.snapshot(), case.after, "{context}");
-                } else {
-                    case.check_recovery(&context);
+                    continue;
+                }
+                let last = case.recover();
+                let now = case.dir.snapshot();
+                match last.unwrap_or_else(|e| panic!("{context}: {e}")) {
+                    Recovery::Clean => {
+                        assert!(now == case.before || now == case.after, "{context}")
+                    }
+                    Recovery::RolledBack => assert_eq!(now, case.before, "{context}"),
+                    Recovery::Completed(..) => assert_eq!(now, case.after, "{context}"),
+                    // A file was moved aside while the stranger kept another
+                    // at its name.
+                    Recovery::Missing(_) | Recovery::Moved { .. } => {
+                        assert_eq!(victim, b"temp", "{context}");
+                        assert_all_present(&case, &now, &context);
+                        assert!(!now.contains_key(OsStr::new(journal::NAME)));
+                        assert!(!now.keys().any(is_temp_name), "{context}");
+                    }
                 }
             }
         }
     }
-    assert!(blocked > 0, "no blocked rollback was exercised");
+    assert!(aside > 0, "no blocked rollback was exercised");
 }
 
 /// Another program saves over a source, as editors do.
@@ -694,7 +723,12 @@ fn a_journal_cannot_move_strangers_or_replace_files() {
         let before = t.snapshot();
         match (recover(&t.0), gone) {
             (Ok(Recovery::Missing(m)), Some(name)) => assert_eq!(m, [os(name)]),
+            (Ok(Recovery::Completed(r, m)), Some(name)) => {
+                assert!(r.is_empty());
+                assert_eq!(m, [os(name)]);
+            }
             (Err(Error::Incomplete { .. }), None) => {}
+            (Ok(Recovery::Moved { .. }), None) => panic!("moved a stranger"),
             (result, _) => panic!("{result:?}"),
         }
         let after = t.snapshot();
@@ -715,11 +749,22 @@ fn a_journal_cannot_move_strangers_or_replace_files() {
     fs::write(t.path(temp_name(7, 0)), b"temp").unwrap();
     put(entry(Phase::One, ino + 1000, b"b", b"001", 0));
     check(None);
-    // The original name is taken.
+    // The original name is taken, and so is the target.
     let temp = fs::metadata(t.path(temp_name(7, 0))).unwrap().ino();
     put(entry(Phase::One, temp, b"a", b"001", 0));
-    check(None);
-    assert_eq!(fs::read(t.path(temp_name(7, 0))).unwrap(), b"temp");
+    let before = t.snapshot();
+    let moved = vec![Rename {
+        from: os(b"a"),
+        to: os(b"a-1"),
+    }];
+    let missing = Vec::new();
+    assert_eq!(recover(&t.0).unwrap(), Recovery::Moved { moved, missing });
+    let after = t.snapshot();
+    assert_eq!(after[&os(b"a-1")], before[&temp_name(7, 0)]);
+    for name in [&b"001"[..], b"a"] {
+        assert_eq!(after[&os(name)], before[&os(name)]);
+    }
+    assert_eq!(after.len(), 3);
 }
 
 fn is_temp_name(name: &OsString) -> bool {
@@ -749,13 +794,18 @@ fn vanished_files_do_not_keep_the_journal() {
                 }
                 let result = case.recover();
                 let now = case.dir.snapshot();
-                // A replacement under a temporary name, or in the way of a
-                // file under one, keeps the journal.
-                if replace && let Err(Error::Incomplete { .. }) = result {
+                // Only a replacement under a temporary name keeps the journal.
+                if replace && is_temp_name(&at.0) {
+                    let Err(Error::Incomplete { files, .. }) = result else {
+                        panic!("{context}: {result:?}");
+                    };
+                    assert!(files.iter().any(|s| s.now.as_ref() == Some(&at.0)));
                     assert!(now.contains_key(OsStr::new(journal::NAME)), "{context}");
-                    assert!(now.keys().any(is_temp_name), "{context}");
-                    assert!(now.values().any(|v| v.1 == b"edited"), "{context}");
+                    assert_eq!(now[&at.0].1, b"edited", "{context}");
                     continue;
+                }
+                if replace {
+                    assert!(now.values().any(|v| v.1 == b"edited"), "{context}");
                 }
                 assert!(result.is_ok(), "{context}: {result:?} {:?}", now.keys());
                 assert_eq!(case.recover().unwrap(), Recovery::Clean, "{context}");
@@ -1053,8 +1103,9 @@ fn a_killed_process_is_recoverable() {
         match recover(&t.0).unwrap() {
             Recovery::Clean => seen[0] += 1,
             Recovery::RolledBack => seen[1] += 1,
-            Recovery::Completed(_) => seen[2] += 1,
+            Recovery::Completed(..) => seen[2] += 1,
             Recovery::Missing(files) => panic!("round {round}: {files:?} not found"),
+            Recovery::Moved { moved, .. } => panic!("round {round}: {moved:?} moved"),
         }
         let got: Vec<usize> = numbered()
             .iter()
@@ -1067,4 +1118,137 @@ fn a_killed_process_is_recoverable() {
         assert_eq!(fs::read_dir(&t.0).unwrap().count(), KILL_FILES);
     }
     println!("clean, rolled back, completed: {seen:?}");
+}
+
+fn set_time(path: &Path, secs: u64) {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+/// The last crash point of `case` at which `wanted` holds.
+fn crashed(case: fn() -> Case, plan: fn(usize) -> Plan, wanted: fn(&Case) -> bool) -> Case {
+    let total = run(plan(usize::MAX), || case().rename()).1;
+    for n in (1..=total).rev() {
+        let case = case();
+        run(plan(n), || case.rename());
+        if case.dir.path(journal::NAME).exists() && wanted(&case) {
+            return case;
+        }
+    }
+    panic!("no such crash point");
+}
+
+fn hidden(case: &Case) -> usize {
+    case.dir
+        .snapshot()
+        .keys()
+        .filter(|n| is_temp_name(n))
+        .count()
+}
+
+/// Another time zone at the next mount.
+#[test]
+fn recovery_on_fat_survives_shifted_times() {
+    let total = run(fat(Plan::default()), || twins().rename()).1;
+    // A whole number of quarter hours, and one that only temporary names allow.
+    for secs in [1_003_600, 996_400, 1_000_007] {
+        for n in 1..=total {
+            let case = twins();
+            run(fat(crashing(n)), || case.rename());
+            for name in case.dir.snapshot().into_keys() {
+                if name != journal::NAME {
+                    set_time(&case.dir.path(name), secs);
+                }
+            }
+            let result = run(fat(Plan::default()), || case.recover()).0.unwrap();
+            let context = format!("{secs}, crash at {n}: {result:?}");
+            assert_eq!(hidden(&case), 0, "{context}");
+            let now = case.dir.snapshot();
+            if secs != 1_000_007 {
+                result.expect(&context);
+                assert!(
+                    contents(&now) == contents(&case.before)
+                        || contents(&now) == contents(&case.after),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unrecognised_file_at_a_temporary_name_is_named() {
+    for plan in [Plan::default(), fat(Plan::default())] {
+        let case = crashed(twins, crashing, |c| hidden(c) == 3);
+        let temp = case.dir.snapshot().into_keys().find(is_temp_name).unwrap();
+        fs::remove_file(case.dir.path(&temp)).unwrap();
+        fs::write(case.dir.path(&temp), b"longer than before").unwrap();
+        let result = run(plan, || case.recover()).0.unwrap();
+        let Err(Error::Incomplete { files, .. }) = result else {
+            panic!("{result:?}");
+        };
+        assert!(files.iter().any(|s| s.now.as_ref() == Some(&temp)));
+    }
+}
+
+/// A swap, then saved over while the journal was still there.
+#[test]
+fn a_finished_rename_is_not_rolled_back() {
+    for plan in [Plan::default, || fat(Plan::default())] {
+        let case = crashed(twins, crashing, |c| hidden(c) == 0);
+        case.dir.write(b"new", b"edited");
+        fs::rename(case.dir.path("new"), case.dir.path("001")).unwrap();
+        let before = case.dir.snapshot();
+        let result = run(plan(), || case.recover()).0.unwrap().unwrap();
+        let Recovery::Completed(renamed, missing) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!((renamed.len(), missing), (2, vec![os(b"002")]));
+        let mut now = case.dir.snapshot();
+        let backup = now.remove(OsStr::new("rivvc-rename.journal.bak"));
+        assert_eq!(backup.is_some(), plan().unstable_inodes);
+        let mut before = before;
+        before.remove(OsStr::new(journal::NAME));
+        assert_eq!(now, before);
+    }
+}
+
+/// On FAT a power cut can leave a file under both names of a rename.
+#[test]
+fn a_file_under_two_names_is_reported_with_both() {
+    let case = crashed(twins, crashing, |c| hidden(c) == 3);
+    let temp = case.dir.snapshot().into_keys().find(is_temp_name).unwrap();
+    let dir = Dir::open(&case.dir.0).unwrap();
+    let entries = Journal::read(&dir).ok().flatten().unwrap().entries;
+    let from = &entries.iter().find(|e| e.temp == temp).unwrap().from;
+    fs::hard_link(case.dir.path(&temp), case.dir.path(from)).unwrap();
+    drop(dir);
+    let result = run(fat(Plan::default()), || case.recover()).0.unwrap();
+    let Err(e @ Error::Incomplete { .. }) = result else {
+        panic!("{result:?}");
+    };
+    let text = e.to_string();
+    assert!(text.contains(&format!("{temp:?} and {from:?}")), "{text}");
+}
+
+#[test]
+fn a_huge_sequence_number_is_refused() {
+    let t = Temp::new();
+    let mut bytes = encode_for_test(&[entry(Phase::One, 1, b"a", b"001", 0)]);
+    let mut slot = u64::MAX.to_le_bytes().to_vec();
+    slot.push(1);
+    slot.extend(journal::fnv1a(&slot).to_le_bytes());
+    bytes[8192..][..slot.len()].copy_from_slice(&slot);
+    fs::write(t.path(journal::NAME), bytes).unwrap();
+    assert!(matches!(recover(&t.0), Err(Error::BadJournal(_))));
+}
+
+#[test]
+fn other_names() {
+    let name = |from: &[u8], max| other_name(OsStr::from_bytes(from), 1, max);
+    assert_eq!(name(b"a.png", 255), "a-1.png");
+    assert_eq!(name(b".hidden", 255), "hidden-1");
+    assert_eq!(name("\u{e9}\u{e9}.p".as_bytes(), 7), "\u{e9}-1.p");
+    assert_eq!(name(&[b'n'; 255], 255).len(), 255);
 }

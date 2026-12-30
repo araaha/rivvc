@@ -6,9 +6,10 @@
 //! rename. Nothing is ever replaced, and symlinks are renamed, not followed.
 //!
 //! A file is known by its inode, or on FAT and exFAT, where that does not
-//! last, by its size and modification time.
+//! last, by its size and modification time; under its temporary name, which
+//! nothing else uses, by its size alone.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -29,8 +30,12 @@ pub struct Rename {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Stuck {
     pub original: OsString,
-    /// The name it has now; `None` if it is at none of the expected ones.
+    /// The name it has now, or the temporary name if something there may be
+    /// it; `None` if nothing is at the expected ones.
     pub now: Option<OsString>,
+    /// On FAT, another name that looks like the same file, as a power cut can
+    /// leave behind.
+    pub also: Option<OsString>,
 }
 
 #[derive(Debug)]
@@ -49,11 +54,14 @@ pub enum Error {
     /// A filesystem error. After [`rename`] every file has the name it had
     /// before; after [`recover`], call it again.
     Io(io::Error),
-    /// [`rename`] failed and undid what it could: these files are no longer
-    /// there under any name of the rename. No journal is left.
+    /// [`rename`] failed and undid what it could: `files` are no longer there
+    /// under any name of the rename, and `moved` (from the original to the
+    /// present name) could not have theirs back as someone else took them.
+    /// Nothing is left to recover.
     Missing {
         cause: io::Error,
         files: Vec<OsString>,
+        moved: Vec<Rename>,
     },
     /// Failed and could not undo everything. The journal stays, so that
     /// [`recover`] can try again.
@@ -71,8 +79,15 @@ impl fmt::Display for Error {
             Error::Pending => write!(f, "an interrupted rename has to be recovered first"),
             Error::BadJournal(why) => write!(f, "{}: {why}", journal::NAME),
             Error::Io(e) => write!(f, "rename failed: {e}"),
-            Error::Missing { cause, files } => {
+            Error::Missing {
+                cause,
+                files,
+                moved,
+            } => {
                 write!(f, "rename failed: {cause}")?;
+                for r in moved {
+                    write!(f, "; {:?} is now {:?}", r.from, r.to)?;
+                }
                 for name in files {
                     write!(f, "; {name:?} was not found")?;
                 }
@@ -87,6 +102,9 @@ impl fmt::Display for Error {
                     match &s.now {
                         Some(now) => write!(f, "; {:?} is now {now:?}", s.original)?,
                         None => write!(f, "; {:?} was not found", s.original)?,
+                    }
+                    if let Some(also) = &s.also {
+                        write!(f, " and {also:?} looks the same")?;
                     }
                 }
                 Ok(())
@@ -122,8 +140,16 @@ pub enum Recovery {
     /// As `RolledBack`, except for these files: they were deleted, replaced or
     /// renamed by someone else. Nothing is left under a temporary name.
     Missing(Vec<OsString>),
-    /// The rename had finished; these are its changes.
-    Completed(Vec<Rename>),
+    /// As `RolledBack`, except that `moved` (from the original to the present
+    /// name) could not have their names back, which others have taken, and
+    /// that `missing` are gone as above.
+    Moved {
+        moved: Vec<Rename>,
+        missing: Vec<OsString>,
+    },
+    /// The rename had finished; these are its changes, and the original names
+    /// of the files that have since been deleted, replaced or renamed.
+    Completed(Vec<Rename>, Vec<OsString>),
 }
 
 /// The changes [`rename`] would make, after all its checks.
@@ -162,8 +188,12 @@ pub fn rename(dir: &Path, names: &[OsString]) -> Result<Vec<Rename>, Error> {
     match forward(&dir, &mut journal) {
         Ok(()) => Ok(mapping(&journal)),
         Err(cause) => match roll_back(&dir, &mut journal) {
-            Ok(files) if files.is_empty() => Err(Error::Io(cause)),
-            Ok(files) => Err(Error::Missing { cause, files }),
+            Ok(u) if u.missing.is_empty() && u.moved.is_empty() => Err(Error::Io(cause)),
+            Ok(u) => Err(Error::Missing {
+                cause,
+                files: u.missing,
+                moved: u.moved,
+            }),
             Err((files, second)) => Err(Error::Incomplete {
                 cause: Some(second.unwrap_or(cause)),
                 files,
@@ -188,22 +218,33 @@ pub fn recover(dir: &Path) -> Result<Recovery, Error> {
     };
     // What we act on must not be lost again by a power cut.
     dir.sync()?;
-    let claimed = claimed(&dir, &journal.entries)?;
-    let mut done = true;
-    for e in &journal.entries {
-        done = done && e.phase == Phase::Two && locate(&dir, e, &claimed)? == Place::Away;
+    if dir.unstable_inodes() {
+        shift_mtimes(&dir, &mut journal.entries)?;
     }
+    // All in phase 2 and nothing hidden: the rename had finished, and whatever
+    // is not at its target has been changed since.
+    let done = journal.entries.iter().all(|e| e.phase == Phase::Two) && !any_temp(&dir, &journal)?;
     let result = if done {
-        journal.remove(&dir)?;
+        let claimed = claimed(&dir, &journal.entries)?;
+        let (mut renamed, mut missing) = (Vec::new(), Vec::new());
+        for (e, r) in journal.entries.iter().zip(mapping(&journal)) {
+            match locate(&dir, e, &claimed)? {
+                Place::Away => renamed.push(r),
+                _ => missing.push(r.from),
+            }
+        }
+        discard(&dir, &journal, !missing.is_empty())?;
         let _ = dir.sync();
-        Recovery::Completed(mapping(&journal))
+        Recovery::Completed(renamed, missing)
     } else {
-        let missing = roll_back(&dir, &mut journal)
+        let Undone { missing, moved } = roll_back(&dir, &mut journal)
             .map_err(|(files, cause)| Error::Incomplete { cause, files })?;
-        if missing.is_empty() {
-            Recovery::RolledBack
-        } else {
+        if !moved.is_empty() {
+            Recovery::Moved { moved, missing }
+        } else if !missing.is_empty() {
             Recovery::Missing(missing)
+        } else {
+            Recovery::RolledBack
         }
     };
     let _ = journal::clean_new(&dir);
@@ -309,29 +350,83 @@ fn forward(dir: &Dir, journal: &mut Journal) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `stat` is of the file of `e`.
-fn is_file_of(dir: &Dir, stat: Stat, e: &Entry) -> bool {
-    !stat.is_dir()
-        && if dir.unstable_inodes() {
-            stat.size == e.size && stat.mtime_ns == e.mtime_ns
-        } else {
-            stat.ino == e.ino
-        }
+/// Whether `name` holds the file of `e`.
+fn holds(dir: &Dir, name: &OsStr, e: &Entry) -> io::Result<bool> {
+    let is_it = |s: Stat| {
+        !s.is_dir()
+            && if !dir.unstable_inodes() {
+                s.ino == e.ino
+            } else if name == e.temp {
+                s.size == e.size || s.ino == e.ino
+            } else {
+                s.size == e.size && s.mtime_ns == e.mtime_ns
+            }
+    };
+    Ok(dir.stat(name)?.is_some_and(is_it))
 }
 
 /// Moves the file of `e`, and no other, to a free name.
 fn move_file(dir: &Dir, e: &Entry, from: &OsStr, to: &OsStr) -> io::Result<()> {
-    let is_it =
-        |name| -> io::Result<bool> { Ok(dir.stat(name)?.is_some_and(|s| is_file_of(dir, s, e))) };
     let changed = || io::Error::other(format!("{from:?} was changed by someone else"));
-    if !is_it(from)? {
+    if !holds(dir, from, e)? {
         return Err(changed());
     }
+    let before = dir.stat(from)?.ok_or_else(changed)?;
     dir.rename_noreplace(from, to)?;
-    if !is_it(to)? {
+    let same = |s: Stat| {
+        if dir.unstable_inodes() {
+            s.size == before.size && s.mtime_ns == before.mtime_ns
+        } else {
+            s.ino == before.ino
+        }
+    };
+    if !dir.stat(to)?.is_some_and(same) {
         // Replaced just before the rename: give it its name back.
         dir.rename_noreplace(to, from)?;
         return Err(changed());
+    }
+    Ok(())
+}
+
+/// FAT stores local time, so another time zone or daylight saving at the next
+/// mount shifts every modification time alike. Finds that shift, a multiple of
+/// a quarter hour, and applies it to the entries, in memory only.
+fn shift_mtimes(dir: &Dir, entries: &mut [Entry]) -> io::Result<()> {
+    const QUARTER: i64 = 15 * 60 * 1_000_000_000;
+    const MOST: u64 = 26 * 4 * QUARTER as u64;
+    // Per shift, how many files show it under temporary names and under any.
+    let mut votes: HashMap<i64, (usize, usize)> = HashMap::new();
+    for e in entries.iter() {
+        let mut found: HashMap<i64, bool> = HashMap::new();
+        for name in [&e.temp, &e.from, &e.to] {
+            let Some(s) = dir.stat(name)? else { continue };
+            let shift = s.mtime_ns.wrapping_sub(e.mtime_ns);
+            if !s.is_dir()
+                && s.size == e.size
+                && shift % QUARTER == 0
+                && shift.unsigned_abs() <= MOST
+            {
+                *found.entry(shift).or_default() |= name == &e.temp;
+            }
+        }
+        for (shift, at_temp) in found {
+            let v = votes.entry(shift).or_default();
+            v.0 += usize::from(at_temp);
+            v.1 += 1;
+        }
+    }
+    let best = votes.into_iter().max_by_key(|&(shift, v)| {
+        (
+            v,
+            shift == 0,
+            std::cmp::Reverse(shift.unsigned_abs()),
+            shift,
+        )
+    });
+    if let Some((shift, _)) = best {
+        for e in entries {
+            e.mtime_ns = e.mtime_ns.wrapping_add(shift);
+        }
     }
     Ok(())
 }
@@ -360,9 +455,7 @@ fn claimed(dir: &Dir, entries: &[Entry]) -> io::Result<HashSet<Vec<u8>>> {
 }
 
 fn locate(dir: &Dir, e: &Entry, claimed: &HashSet<Vec<u8>>) -> io::Result<Place> {
-    let is_it =
-        |name| -> io::Result<bool> { Ok(dir.stat(name)?.is_some_and(|s| is_file_of(dir, s, e))) };
-    if is_it(&e.temp)? {
+    if holds(dir, &e.temp, e)? {
         return Ok(Place::Temp);
     }
     let away = match e.phase {
@@ -372,7 +465,7 @@ fn locate(dir: &Dir, e: &Entry, claimed: &HashSet<Vec<u8>>) -> io::Result<Place>
         }
         Phase::Two => &e.to,
     };
-    Ok(if is_it(away)? {
+    Ok(if holds(dir, away, e)? {
         Place::Away
     } else {
         Place::Missing
@@ -381,21 +474,38 @@ fn locate(dir: &Dir, e: &Entry, claimed: &HashSet<Vec<u8>>) -> io::Result<Place>
 
 type Failure = (Vec<Stuck>, Option<io::Error>);
 
-/// Where the files are that do not have their original names.
-fn displaced(dir: &Dir, journal: &Journal) -> Vec<Stuck> {
+/// Where the files are that do not have their original names, `moved` being
+/// known.
+fn displaced(dir: &Dir, journal: &Journal, moved: &[Rename]) -> Vec<Stuck> {
     // Only for the report: on error, go by the names alone.
     let claimed = claimed(dir, &journal.entries).unwrap_or_default();
     let mut out = Vec::new();
     for e in &journal.entries {
-        let now = match locate(dir, e, &claimed) {
-            Ok(Place::Away) if e.phase == Phase::One => continue,
-            Ok(Place::Away) => Some(&e.to),
-            Ok(Place::Temp) => Some(&e.temp),
-            Ok(Place::Missing) | Err(_) => None,
+        let mut also = None;
+        let now = if let Some(r) = moved.iter().find(|r| r.from == e.from) {
+            Some(&r.to)
+        } else {
+            match locate(dir, e, &claimed) {
+                Ok(Place::Away) if e.phase == Phase::One => continue,
+                Ok(Place::Away) => Some(&e.to),
+                Ok(Place::Temp) => {
+                    if dir.unstable_inodes() {
+                        also = [&e.from, &e.to]
+                            .into_iter()
+                            .find(|name| holds(dir, name, e).unwrap_or(false));
+                    }
+                    Some(&e.temp)
+                }
+                // Something is there, though it does not look like the file.
+                Ok(Place::Missing) | Err(_) => {
+                    matches!(dir.stat(&e.temp), Ok(Some(_))).then_some(&e.temp)
+                }
+            }
         };
         out.push(Stuck {
             original: e.from.clone(),
             now: now.cloned(),
+            also: also.cloned(),
         });
     }
     out
@@ -411,16 +521,69 @@ fn any_temp(dir: &Dir, journal: &Journal) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Gives every file it can its original name back and removes the journal if
-/// that is all of them, or all that still exist: it returns the original names
-/// of those that are gone.
-fn roll_back(dir: &Dir, journal: &mut Journal) -> Result<Vec<OsString>, Failure> {
+/// The `n`th other visible name for the file that was `from`.
+fn other_name(from: &OsStr, n: u32, name_max: usize) -> OsString {
+    let mut ext = journal::extension(from);
+    let stem = &from.as_bytes()[..from.len() - ext.len()];
+    let stem = &stem[stem.iter().position(|&c| c != b'.').unwrap_or(stem.len())..];
+    let number = format!("-{n}");
+    if number.len() + ext.len() > name_max {
+        ext = b"";
+    }
+    let mut len = stem.len().min(name_max - number.len() - ext.len());
+    // Do not cut a UTF-8 character apart, which FAT would refuse.
+    while len > 0 && len < stem.len() && stem[len] & 0xc0 == 0x80 {
+        len -= 1;
+    }
+    OsString::from_vec([&stem[..len], number.as_bytes(), ext].concat())
+}
+
+/// Takes a file whose original name is taken out of hiding: to its target
+/// name, or else to another one. Returns the name.
+fn move_aside(dir: &Dir, e: &Entry) -> io::Result<OsString> {
+    let name_max = dir.name_max();
+    let others = (1..1000).map(|n| other_name(&e.from, n, name_max));
+    for name in std::iter::once(e.to.clone()).chain(others) {
+        match move_file(dir, e, &e.temp, &name) {
+            Ok(()) => return Ok(name),
+            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::EEXIST))
+}
+
+/// Ends the use of the journal. If files were not found where they cannot be
+/// told apart for certain, it is kept under another name, which blocks nothing.
+fn discard(dir: &Dir, journal: &Journal, lost: bool) -> io::Result<()> {
+    if lost && dir.unstable_inodes() {
+        journal.retire(dir)
+    } else {
+        journal.remove(dir)
+    }
+}
+
+/// What a rollback could not undo but need not be tried again.
+struct Undone {
+    /// Original names of the files that are gone.
+    missing: Vec<OsString>,
+    /// Files that are under other names than their original ones.
+    moved: Vec<Rename>,
+}
+
+/// Gives every file it can its original name back, or another visible one if
+/// that is taken, and removes the journal if nothing that still exists is left
+/// under a temporary name.
+fn roll_back(dir: &Dir, journal: &mut Journal) -> Result<Undone, Failure> {
     let mut cause = None;
     let mut missing = Vec::new();
+    let mut moved = Vec::new();
+    // Set by errors after which another try may do better.
+    let mut retry = false;
     journal.forget_unwritten();
     let claimed = match claimed(dir, &journal.entries) {
         Ok(claimed) => claimed,
-        Err(e) => return Err((displaced(dir, journal), Some(e))),
+        Err(e) => return Err((displaced(dir, journal, &moved), Some(e))),
     };
 
     // Phase 2 files leave their targets first: a target may be the source of
@@ -438,16 +601,20 @@ fn roll_back(dir: &Dir, journal: &mut Journal) -> Result<Vec<OsString>, Failure>
         match back {
             Ok(true) => journal.entries[i].phase = Phase::One,
             Ok(false) => missing.push(e.from.clone()),
-            Err(e) => cause = Some(e),
+            Err(e) => {
+                retry |= e.raw_os_error() != Some(libc::EEXIST);
+                cause = Some(e);
+            }
         }
     }
     if journal.behind() {
         // Phase 1 must be on disk before anything goes back to its source.
         if let Err(e) = dir.sync().and_then(|()| journal.update(dir)) {
-            return Err((displaced(dir, journal), Some(e)));
+            return Err((displaced(dir, journal, &moved), Some(e)));
         }
     }
 
+    let mut blocked = Vec::new();
     for e in journal.entries.iter().filter(|e| e.phase == Phase::One) {
         let back = locate(dir, e, &claimed).and_then(|place| match place {
             Place::Temp => move_file(dir, e, &e.temp, &e.from).map(|()| true),
@@ -457,7 +624,35 @@ fn roll_back(dir: &Dir, journal: &mut Journal) -> Result<Vec<OsString>, Failure>
         match back {
             Ok(true) => {}
             Ok(false) => missing.push(e.from.clone()),
-            Err(e) => cause = Some(e),
+            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
+                // Without inodes the file may be under both names: leave that.
+                if dir.unstable_inodes() && holds(dir, &e.from, e).unwrap_or(true) {
+                    cause = Some(err);
+                } else {
+                    blocked.push((e, err));
+                }
+            }
+            Err(e) => {
+                retry = true;
+                cause = Some(e);
+            }
+        }
+    }
+    // Only now is every name that another file goes back to taken again.
+    for (e, err) in blocked {
+        if retry {
+            cause = Some(err);
+            continue;
+        }
+        match move_aside(dir, e) {
+            Ok(to) => moved.push(Rename {
+                from: e.from.clone(),
+                to,
+            }),
+            Err(e) => {
+                retry = true;
+                cause = Some(e);
+            }
         }
     }
 
@@ -467,14 +662,14 @@ fn roll_back(dir: &Dir, journal: &mut Journal) -> Result<Vec<OsString>, Failure>
         if cause.is_some() || (!missing.is_empty() && any_temp(dir, journal)?) {
             return Ok(false);
         }
-        journal.remove(dir)?;
+        discard(dir, journal, !missing.is_empty())?;
         let _ = dir.sync();
         Ok(true)
     });
     match finished {
-        Ok(true) => Ok(missing),
-        Ok(false) => Err((displaced(dir, journal), cause)),
-        Err(e) => Err((displaced(dir, journal), Some(e))),
+        Ok(true) => Ok(Undone { missing, moved }),
+        Ok(false) => Err((displaced(dir, journal, &moved), cause)),
+        Err(e) => Err((displaced(dir, journal, &moved), Some(e))),
     }
 }
 

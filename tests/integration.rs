@@ -265,9 +265,10 @@ fn killed_rename_recovers_with_the_saved_order() {
         c.wait().unwrap();
         match rename::recover(&folder).unwrap() {
             rename::Recovery::RolledBack => rolled += 1,
-            rename::Recovery::Completed(_) => completed += 1,
+            rename::Recovery::Completed(..) => completed += 1,
             rename::Recovery::Clean => {}
             rename::Recovery::Missing(files) => panic!("round {round}: {files:?} not found"),
+            rename::Recovery::Moved { moved, .. } => panic!("round {round}: {moved:?} moved"),
         }
         assert_eq!(listing(&folder).len(), N);
         let now = contents(&folder, &session(&state, &folder));

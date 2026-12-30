@@ -18,6 +18,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -26,6 +27,8 @@ use super::dir::{Dir, step, step_alloc, step_in_place};
 
 pub(super) const NAME: &str = ".rivvc-rename.journal";
 const NEW_NAME: &str = ".rivvc-rename.journal.tmp";
+/// Where a journal that may still be of use is put aside.
+const BACKUP_NAME: &str = "rivvc-rename.journal.bak";
 const MAGIC: &[u8] = b"rivvc-rename 2\n";
 const TEMP_PREFIX: &str = ".rivvc-tmp-";
 /// Names starting with this are ours and are never renamed.
@@ -54,8 +57,9 @@ pub(super) struct Entry {
 
 pub(super) struct Journal {
     pub entries: Vec<Entry>,
-    /// Inode of the journal file, so that only our own is written or removed.
-    file: u64,
+    /// The journal file, held open: that keeps its inode number also on FAT,
+    /// so that only our own is written or removed.
+    file: File,
     /// The slot that counts, its sequence number and its phases.
     slot: usize,
     seq: u64,
@@ -244,6 +248,10 @@ fn decode(bytes: &[u8]) -> Result<(Vec<Entry>, usize, u64), &'static str> {
         })
         .max_by_key(|&(_, seq, _)| seq)
         .ok_or("the journal is corrupt")?;
+    // Far beyond what updates reach; the next one must not overflow.
+    if seq > u64::MAX / 2 {
+        return Err("impossible sequence number in the journal");
+    }
     for (index, (e, phase)) in entries.iter_mut().zip(phases).enumerate() {
         e.phase = phase;
         if bad_name(&e.from).is_some()
@@ -297,8 +305,8 @@ pub(super) fn clean_new(dir: &Dir) -> io::Result<OsString> {
     free.ok_or_else(|| io::Error::other("the journal's temporary names are all taken"))
 }
 
-/// Writes `entries` to a new file and returns its name and inode.
-fn write_new(dir: &Dir, entries: &[Entry]) -> io::Result<(OsString, u64)> {
+/// Writes `entries` to a new file and returns its name and the open file.
+fn write_new(dir: &Dir, entries: &[Entry]) -> io::Result<(OsString, File)> {
     let name = clean_new(dir)?;
     let bytes = encode(entries);
     if bytes.len() as u64 > MAX_BYTES {
@@ -315,12 +323,10 @@ fn write_new(dir: &Dir, entries: &[Entry]) -> io::Result<(OsString, u64)> {
         }
         step_alloc()?;
         file.sync_all()?;
-        let stat = dir.stat(&name)?;
-        stat.map(|s| s.ino)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        Ok(file)
     })();
     match written {
-        Ok(ino) => Ok((name, ino)),
+        Ok(file) => Ok((name, file)),
         Err(e) => {
             let _ = dir.unlink(&name);
             Err(e)
@@ -329,7 +335,7 @@ fn write_new(dir: &Dir, entries: &[Entry]) -> io::Result<(OsString, u64)> {
 }
 
 impl Journal {
-    fn new(entries: Vec<Entry>, file: u64, slot: usize, seq: u64) -> Journal {
+    fn new(entries: Vec<Entry>, file: File, slot: usize, seq: u64) -> Journal {
         let disk = entries.iter().map(|e| e.phase).collect();
         Journal {
             entries,
@@ -364,7 +370,7 @@ impl Journal {
         if !stat.is_file() {
             return Err(ReadError::Bad("the journal is not a regular file"));
         }
-        let mut file = dir.open_read(NAME.as_ref())?;
+        let mut file = dir.open_update(NAME.as_ref())?;
         step()?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -382,12 +388,13 @@ impl Journal {
         // The process that wrote the slot may have died before syncing it.
         step()?;
         file.sync_all()?;
-        Ok(Some(Journal::new(entries, stat.ino, slot, seq)))
+        Ok(Some(Journal::new(entries, file, slot, seq)))
     }
 
     fn check_ours(&self, dir: &Dir) -> io::Result<()> {
+        let ino = self.file.metadata()?.ino();
         match dir.stat(NAME.as_ref())? {
-            Some(s) if s.ino == self.file => Ok(()),
+            Some(s) if s.ino == ino => Ok(()),
             _ => Err(io::Error::other("the journal was changed by someone else")),
         }
     }
@@ -418,11 +425,7 @@ impl Journal {
         if !self.behind() {
             return Ok(());
         }
-        let file = dir.open_write(NAME.as_ref())?;
-        step()?;
-        if file.metadata()?.ino() != self.file {
-            return Err(io::Error::other("the journal was changed by someone else"));
-        }
+        self.check_ours(dir)?;
         let entries = &self.entries;
         let count = entries.len();
         let head: usize = entries
@@ -436,12 +439,12 @@ impl Journal {
         let half = bytes.len() / 2;
         for (part, at) in [(&bytes[..half], at), (&bytes[half..], at + half)] {
             step_in_place()?;
-            file.write_all_at(part, at as u64)?;
+            self.file.write_all_at(part, at as u64)?;
         }
         // From here on the new phases may be read back, durable or not.
         self.unsynced = true;
         step_in_place()?;
-        file.sync_data()?;
+        self.file.sync_data()?;
         self.unsynced = false;
         self.slot = slot;
         self.seq += 1;
@@ -452,6 +455,22 @@ impl Journal {
     pub fn remove(&self, dir: &Dir) -> io::Result<()> {
         self.check_ours(dir)?;
         dir.unlink(NAME.as_ref())
+    }
+
+    /// Renames the journal to a visible backup name, replacing nothing.
+    pub fn retire(&self, dir: &Dir) -> io::Result<()> {
+        self.check_ours(dir)?;
+        for i in 0..100 {
+            let mut name = OsString::from(BACKUP_NAME);
+            if i > 0 {
+                name.push(i.to_string());
+            }
+            match dir.rename_noreplace(NAME.as_ref(), &name) {
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                done => return done,
+            }
+        }
+        Err(io::Error::other("the journal's backup names are all taken"))
     }
 }
 

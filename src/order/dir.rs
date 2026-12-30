@@ -132,10 +132,10 @@ impl Dir {
         self.openat(name, libc::O_RDONLY | libc::O_NONBLOCK)
     }
 
-    /// Opens to overwrite, without creating or truncating.
-    pub fn open_write(&self, name: &OsStr) -> io::Result<File> {
+    /// Opens to read and overwrite, without creating or truncating.
+    pub fn open_update(&self, name: &OsStr) -> io::Result<File> {
         step()?;
-        self.openat(name, libc::O_WRONLY | libc::O_NONBLOCK)
+        self.openat(name, libc::O_RDWR | libc::O_NONBLOCK)
     }
 
     pub fn create_new(&self, name: &OsStr) -> io::Result<File> {
