@@ -1,0 +1,199 @@
+# rivvc configuration. Copy to $XDG_CONFIG_HOME/rivvc/config.toml (or
+# ~/.config/rivvc/config.toml). Every value shown is the default, so anything
+# can be left out. A bad item is reported on stderr and keeps its default.
+# Colours are "#rrggbb" or "#rrggbbaa".
+
+# Window background.
+background = "#242424"
+# How a new image is shown: "optimal" (fit, but never enlarge), "fit", "fill",
+# "width" or "height".
+scale = "fit"
+
+[viewer]
+# MB of decoded images kept in memory.
+memory_limit = 512
+# true: `rivvc photo.jpg` browses the whole folder, starting at that image.
+adjacent = false
+# true: the zoom mode carries over from one image to the next.
+keep_zoom = false
+
+# Font of the status bar.
+[font]
+# A family name, or a font file (absolute or starting with ~/).
+family = "MesloLGS NF"
+# Logical pixels, 4 to 200.
+size = 14
+
+[bar]
+visible = true
+# "top" or "bottom".
+position = "bottom"
+# Modules, in order: "mode", "name", "path", "index", "dimensions", "scale",
+# "filesize", "format", "mtime", "marks", "keys" (what has been typed of a
+# command), "order-modified" and "loading".
+left = ["mode", "name", "dimensions", "scale"]
+center = []
+right = ["marks", "keys", "index"]
+
+[bar.colors]
+background = "#242424"
+foreground = "#ebdbb2"
+# Any module name may be given its own fg and bg.
+mode = { fg = "#242424", bg = "#ebdbb2" }
+
+# For the gallery, which does not exist yet.
+[thumbnails]
+# Pixels, 16 to 1024.
+size = 128
+# MB on disk.
+cache_limit = 512
+# MB in memory.
+memory_limit = 256
+# Which are made ahead of time: "folder", "nearby" or "off".
+background = "folder"
+
+# Key sequences are written as in vim: "gg", "<C-s>", "<S-Tab>", "<A-x>",
+# "<D-x>" (super), "<Space>", "<CR>", "<Esc>", "<Tab>", "<BS>", "<Del>",
+# "<Left>", "<Home>", "<PageUp>", "<F1>", "<KPAdd>", "<lt>". Entries add to or
+# replace the defaults; "none" unbinds.
+#
+# A count typed first repeats: 5n goes five files on, 10l pans ten steps, 3=
+# zooms three steps and 5G goes to the fifth file.
+#
+# Actions: next, previous, first, last, skip N, pan DIR, page-pan DIR,
+# zoom-in, zoom-out, actual-size, center, scale MODE, rotate-left,
+# rotate-right, flip-horizontal, flip-vertical, toggle-antialiasing,
+# toggle-fullscreen, toggle-bar, cancel, quit, none and
+# exec COMMAND. DIR is left, down, up or right.
+#
+# exec runs the command directly, never through a shell. {file} is the current
+# file, and a word {files} is each marked file, or the current one.
+#
+# Not implemented yet (they do nothing): print-quit, mode, slideshow, reload,
+# remove, alternate, toggle-checkerboard, toggle-animation, frame-next,
+# frame-previous, move, nudge, page-up, page-down, thumb-larger,
+# thumb-smaller, toggle-mark, mark-next, unmark-previous, mark-range,
+# invert-marks, unmark-all, next-marked, previous-marked, visual-select, cut,
+# paste-after, paste-before, move-to-position, move-to-start, move-to-end,
+# undo, redo, write-order.
+[keys]
+# Milliseconds an ambiguous sequence waits for its next key.
+timeout = 1000
+
+[keys.viewer]
+"q" = "quit"
+"Q" = "print-quit"
+"<CR>" = "mode gallery"
+"f" = "toggle-fullscreen"
+"<C-s>" = "toggle-bar"
+"X" = "exec garbage put -q -- {files}"
+"g" = "first"
+"G" = "last"
+"r" = "reload"
+"D" = "remove"
+"m" = "toggle-mark"
+"M" = "mark-range"
+"<C-m>" = "invert-marks"
+"<C-u>" = "unmark-all"
+"N" = "next-marked"
+"P" = "previous-marked"
+"n" = "next"
+"p" = "previous"
+"<Space>" = "next"
+"<BS>" = "previous"
+"]" = "skip 10"
+"[" = "skip -10"
+"<C-6>" = "alternate"
+"<C-n>" = "frame-next"
+"<C-p>" = "frame-previous"
+"<C-Space>" = "toggle-animation"
+"<C-a>" = "toggle-animation"
+"h" = "pan left"
+"j" = "pan down"
+"k" = "pan up"
+"l" = "pan right"
+"<Left>" = "pan left"
+"<Down>" = "pan down"
+"<Up>" = "pan up"
+"<Right>" = "pan right"
+"<C-h>" = "page-pan left"
+"<C-j>" = "page-pan down"
+"<C-k>" = "page-pan up"
+"<C-l>" = "page-pan right"
+"<C-Left>" = "page-pan left"
+"<C-Down>" = "page-pan down"
+"<C-Up>" = "page-pan up"
+"<C-Right>" = "page-pan right"
+"=" = "zoom-in"
+"<KPAdd>" = "zoom-in"
+"-" = "zoom-out"
+"<KPSubtract>" = "zoom-out"
+"z" = "center"
+"+" = "actual-size"
+"w" = "scale optimal"
+"W" = "scale fit"
+"F" = "scale fill"
+"e" = "scale width"
+"E" = "scale height"
+"," = "rotate-left"
+"." = "rotate-right"
+"H" = "flip-horizontal"
+"V" = "flip-vertical"
+"a" = "toggle-antialiasing"
+"A" = "toggle-checkerboard"
+"s" = "slideshow"
+"<Esc>" = "cancel"
+
+# The gallery does not exist yet.
+[keys.gallery]
+"q" = "quit"
+"Q" = "print-quit"
+"<CR>" = "mode viewer"
+"f" = "toggle-fullscreen"
+"<C-s>" = "toggle-bar"
+"X" = "exec garbage put -q -- {files}"
+"gg" = "first"
+"G" = "last"
+"r" = "reload"
+"R" = "reload"
+"D" = "remove"
+"<Tab>" = "mark-next"
+"<S-Tab>" = "unmark-previous"
+"m" = "toggle-mark"
+"M" = "mark-range"
+"<C-m>" = "invert-marks"
+"<C-u>" = "unmark-all"
+"N" = "next-marked"
+"[m" = "previous-marked"
+"]m" = "next-marked"
+"h" = "move left"
+"j" = "move down"
+"k" = "move up"
+"l" = "move right"
+"<Left>" = "move left"
+"<Down>" = "move down"
+"<Up>" = "move up"
+"<Right>" = "move right"
+"<C-j>" = "page-down"
+"<C-Down>" = "page-down"
+"<C-k>" = "page-up"
+"<C-Up>" = "page-up"
+"=" = "thumb-larger"
+"<KPAdd>" = "thumb-larger"
+"-" = "thumb-smaller"
+"<KPSubtract>" = "thumb-smaller"
+"v" = "visual-select"
+"d" = "cut"
+"p" = "paste-after"
+"P" = "paste-before"
+"H" = "nudge left"
+"J" = "nudge down"
+"K" = "nudge up"
+"L" = "nudge right"
+"gm" = "move-to-position"
+"gH" = "move-to-start"
+"gL" = "move-to-end"
+"u" = "undo"
+"<C-r>" = "redo"
+"W" = "write-order"
+"<Esc>" = "cancel"

@@ -5,6 +5,7 @@ use super::*;
 use crate::action::Action;
 use crate::bar::ModuleColors;
 use crate::keymap::parse_keys;
+use crate::toml::Data;
 
 /// The example of the module documentation.
 const EXAMPLE: &str = r##"
@@ -317,4 +318,23 @@ fn finds_the_file() {
     assert_eq!(path(Some("relative"), Some("/h")), home);
     assert_eq!(path(None, Some("")), None);
     assert_eq!(path(None, None), None);
+}
+
+#[test]
+fn the_example_file_spells_out_the_defaults() {
+    let text = include_str!("../../config.example.toml");
+    let (config, warnings) = Config::parse(text);
+    assert_eq!(warnings, []);
+    assert_eq!(config, Config::default());
+    // Equal to the defaults would also hold with bindings left out.
+    let root = crate::toml::parse(text).unwrap();
+    let Some(Data::Table(keys)) = root.get("keys").map(|v| &v.data) else {
+        panic!("no [keys]");
+    };
+    for (mode, count) in [("viewer", 62), ("gallery", 51)] {
+        let Some(Data::Table(table)) = keys.get(mode).map(|v| &v.data) else {
+            panic!("no [keys.{mode}]");
+        };
+        assert_eq!(table.iter().count(), count, "{mode}");
+    }
 }
