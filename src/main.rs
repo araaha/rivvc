@@ -1,6 +1,8 @@
 //! rivvc, a Wayland image viewer.
 
+mod action;
 mod app;
+mod input;
 mod trace;
 mod wl;
 mod xkb;
@@ -10,9 +12,9 @@ use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::thread;
 
-use rivvc::{decode, files};
+use rivvc::browse;
 
-use crate::app::{Error, Picture};
+use crate::app::Error;
 use crate::trace::trace;
 
 fn main() -> ExitCode {
@@ -42,9 +44,9 @@ fn run(args: Vec<OsString>) -> Result<(), Error> {
         .name("rivvc-decode".into())
         .spawn(move || {
             let _done = done;
-            let picture = first_image(&args);
+            let opened = browse::open(&args);
             trace!("decode done");
-            picture
+            opened
         })
         .map_err(|e| Error::Io("cannot start a thread", e))?;
     let conn = match wl::conn::connect() {
@@ -53,28 +55,4 @@ fn run(args: Vec<OsString>) -> Result<(), Error> {
     };
     trace!("wayland connected");
     app::run(conn, decoder, decoded)
-}
-
-/// The first of the files that decodes; the others are reported.
-fn first_image(args: &[OsString]) -> Option<Picture> {
-    let (paths, errors) = files::collect(args);
-    for e in errors {
-        eprintln!("rivvc: {e}");
-    }
-    for path in &paths {
-        match decode::decode_file(path) {
-            Ok(image) => {
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                // Keeps the title within a protocol message and free of NULs.
-                let name: String = name.to_string_lossy().chars().take(200).collect();
-                return Some(Picture {
-                    title: format!("{name} - rivvc"),
-                    image,
-                });
-            }
-            Err(e) => eprintln!("rivvc: {}: {e}", path.display()),
-        }
-    }
-    eprintln!("rivvc: no image could be decoded");
-    None
 }

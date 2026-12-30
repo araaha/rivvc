@@ -72,6 +72,22 @@ pub fn decode_file(path: &Path) -> Result<Image, DecodeError> {
     decode_bytes(&read_file(path)?)
 }
 
+/// The size of the image, from its headers alone: no pixels are decoded or
+/// allocated. Width and height are as stored, so EXIF orientation may swap
+/// them. `None` if decoding would fail for want of a usable size.
+pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let format = sniff(data)?;
+    let (width, height) = match format {
+        Format::Png => png::dimensions(data),
+        Format::Jpeg => jpeg::dimensions(data),
+        Format::Gif => gif::dimensions(data),
+        Format::Webp => webp::dimensions(data),
+    }
+    .ok()?;
+    pixel_count(format, width, height).ok()?;
+    Some((width, height))
+}
+
 /// Decodes an image held in memory.
 pub fn decode_bytes(data: &[u8]) -> Result<Image, DecodeError> {
     match sniff(data).ok_or(DecodeError::UnknownFormat)? {
@@ -82,7 +98,7 @@ pub fn decode_bytes(data: &[u8]) -> Result<Image, DecodeError> {
     }
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>, DecodeError> {
+pub fn read_file(path: &Path) -> Result<Vec<u8>, DecodeError> {
     // O_NONBLOCK keeps open() from waiting for the other end of a FIFO.
     let file = OpenOptions::new()
         .read(true)

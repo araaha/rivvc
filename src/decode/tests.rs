@@ -491,3 +491,28 @@ fn jpeg_failing_after_a_warning_is_an_error() {
         got.map(|i| (i.width, i.height, i.pixels[0]))
     );
 }
+
+#[test]
+fn dimensions_come_from_the_headers() {
+    let rgb = png(3, 2, 2, &[7; 18]);
+    let gif = gif((4, 3), [0, 0, 4, 3], 0, None, &gif_data(&[0; 12]));
+    let files: [&[u8]; 9] = [
+        &rgb,
+        &gif,
+        WEBP_ALPHA,
+        WEBP_LOSSY,
+        WEBP_ANIM,
+        JPEG_GRAY,
+        JPEG_RGB,
+        JPEG_CMYK,
+        JPEG_PROGRESSIVE,
+    ];
+    for data in files {
+        let image = decode(data);
+        assert_eq!(dimensions(data), Some((image.width, image.height)));
+        for end in 0..data.len() {
+            dimensions(&data[..end]);
+        }
+    }
+    assert_eq!(dimensions(b"nothing"), None);
+}

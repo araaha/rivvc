@@ -1,0 +1,378 @@
+//! The keyboard and the pointer, and doing what they ask for.
+
+use std::time::Instant;
+
+use rivvc::browse::Nav;
+
+use super::{App, Error, Global, MAX_KEYMAP_SIZE};
+use crate::action::Action;
+use crate::input::{self, Wheel};
+use crate::trace::trace;
+use crate::wl::conn::Event;
+use crate::wl::shm::Mapping;
+use crate::wl::wire::Args;
+use crate::wl::{Interface, event, request};
+use crate::xkb;
+
+const CAPABILITY_POINTER: u32 = 1;
+const CAPABILITY_KEYBOARD: u32 = 2;
+const PRESSED: u32 = 1;
+const BTN_LEFT: u32 = 0x110;
+const BTN_MIDDLE: u32 = 0x112;
+const AXIS_VERTICAL: u32 = 0;
+const SHAPE_DEFAULT: u32 = 1;
+const SHAPE_GRABBING: u32 = 17;
+
+pub(super) struct Pointer {
+    id: u32,
+    /// `wp_cursor_shape_device_v1`, if the compositor has the protocol.
+    shape: Option<u32>,
+    /// Serial of the latest enter.
+    serial: u32,
+    /// Logical position on the surface.
+    at: (f64, f64),
+    /// The middle button is down.
+    dragging: bool,
+    wheel: Wheel,
+}
+
+/// `wl_fixed`: 24.8 bits.
+fn fixed(args: &mut Args) -> Result<f64, Error> {
+    Ok(f64::from(args.int()?) / 256.0)
+}
+
+impl App {
+    pub(super) fn capabilities(&mut self, capabilities: u32) {
+        let Some(seat) = self.globals.seat else {
+            return;
+        };
+        self.keyboard_capability(seat, capabilities & CAPABILITY_KEYBOARD != 0);
+        self.pointer_capability(seat, capabilities & CAPABILITY_POINTER != 0);
+    }
+
+    fn keyboard_capability(&mut self, seat: Global, present: bool) {
+        if present && self.keyboard.is_none() {
+            let id = self.objects.create(Interface::Keyboard);
+            self.conn
+                .request(seat.id, request::SEAT_GET_KEYBOARD)
+                .uint(id);
+            self.keyboard = Some(id);
+        } else if !present && let Some(id) = self.keyboard.take() {
+            if seat.version >= 3 {
+                self.conn.request(id, request::KEYBOARD_RELEASE);
+            }
+            self.objects.destroy(id);
+            self.keymap = None;
+            self.xkb = None;
+            self.repeat.cancel();
+        }
+    }
+
+    fn pointer_capability(&mut self, seat: Global, present: bool) {
+        if present && self.pointer.is_none() {
+            let id = self.objects.create(Interface::Pointer);
+            self.conn
+                .request(seat.id, request::SEAT_GET_POINTER)
+                .uint(id);
+            self.pointer = Some(Pointer {
+                id,
+                shape: None,
+                serial: 0,
+                at: (0.0, 0.0),
+                dragging: false,
+                wheel: Wheel::default(),
+            });
+        } else if !present && let Some(pointer) = self.pointer.take() {
+            if let Some(shape) = pointer.shape {
+                self.conn
+                    .request(shape, request::CURSOR_SHAPE_DEVICE_DESTROY);
+                self.objects.destroy(shape);
+            }
+            if seat.version >= 3 {
+                self.conn.request(pointer.id, request::POINTER_RELEASE);
+            }
+            self.objects.destroy(pointer.id);
+        }
+    }
+
+    /// Sets the cursor over the window, if the compositor can do it by name.
+    fn set_cursor(&mut self, shape: u32) {
+        let Some(manager) = self.globals.cursor_shape else {
+            return;
+        };
+        let Some(pointer) = &mut self.pointer else {
+            return;
+        };
+        let device = *pointer.shape.get_or_insert_with(|| {
+            let id = self.objects.create(Interface::CursorShapeDevice);
+            self.conn
+                .request(manager.id, request::CURSOR_SHAPE_MANAGER_GET_POINTER)
+                .uint(id)
+                .uint(pointer.id);
+            id
+        });
+        self.conn
+            .request(device, request::CURSOR_SHAPE_DEVICE_SET_SHAPE)
+            .uint(pointer.serial)
+            .uint(shape);
+    }
+
+    pub(super) fn keyboard_event(&mut self, e: Event) -> Result<(), Error> {
+        let mut args = Args::new(&e.body);
+        match e.header.opcode {
+            event::KEYBOARD_KEYMAP => {
+                let format = args.uint()?;
+                let size = args.uint()?;
+                self.xkb = None;
+                // 1 is xkb_v1, the only format with text in it.
+                self.keymap = e.fd.filter(|_| format == 1).map(|fd| (fd, size));
+            }
+            event::KEYBOARD_LEAVE => self.repeat.cancel(),
+            event::KEYBOARD_MODIFIERS => {
+                let _serial = args.uint()?;
+                self.modifiers = xkb::Modifiers {
+                    depressed: args.uint()?,
+                    latched: args.uint()?,
+                    locked: args.uint()?,
+                    group: args.uint()?,
+                };
+                if let Some(k) = &mut self.xkb {
+                    k.update(self.modifiers);
+                }
+            }
+            event::KEYBOARD_KEY => {
+                let _serial = args.uint()?;
+                let _time = args.uint()?;
+                let key = args.uint()?;
+                if args.uint()? == PRESSED {
+                    self.key_press(key);
+                } else {
+                    self.repeat.release(key);
+                }
+            }
+            event::KEYBOARD_REPEAT_INFO => {
+                let rate = args.int()?;
+                let delay = args.int()?;
+                self.repeat.set_info(rate, delay);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn key_press(&mut self, key: u32) {
+        self.load_keymap();
+        let sym = self.xkb.as_ref().map_or(0, |k| k.sym(key));
+        trace!("key {key} pressed, sym {sym:#x}");
+        if input::is_modifier(sym) {
+            return;
+        }
+        let action = if self.modifiers.alt_or_super() {
+            None
+        } else {
+            input::lookup(sym, self.modifiers.control())
+        };
+        match action {
+            Some(action) if action.repeats() => {
+                self.act(action);
+                self.repeating = action;
+                self.repeat.press(key, Instant::now());
+            }
+            _ => {
+                self.repeat.cancel();
+                if let Some(action) = action {
+                    self.act(action);
+                }
+            }
+        }
+    }
+
+    /// Acts on a due key repeat. To be called once all input received has been
+    /// handled, so that a release stops it first.
+    pub(super) fn repeat_tick(&mut self) {
+        if self.repeat.tick(Instant::now()).is_none() {
+            return;
+        }
+        // Moving on before the last image was seen would only pile up work.
+        if matches!(self.repeating, Action::Go(_)) && !self.image_on_screen() {
+            return;
+        }
+        self.act(self.repeating);
+    }
+
+    /// The image to show has been drawn, and the compositor wants the next
+    /// frame.
+    fn image_on_screen(&self) -> bool {
+        self.browser.as_ref().is_some_and(|b| !b.is_pending())
+            && self.shown.is_some_and(|s| s.image == self.image_serial)
+            && self.frame.is_none()
+    }
+
+    fn navigate(&mut self, nav: Nav) {
+        if self.browser.as_mut().is_some_and(|b| b.navigate(nav)) {
+            self.image_changed();
+        }
+    }
+
+    /// Changes to the view show up in the next `draw`.
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Quit => self.quit = true,
+            Action::Fullscreen => {
+                let on = !self.fullscreen_asked.unwrap_or(self.fullscreen);
+                self.fullscreen_asked = Some(on);
+                if !on {
+                    self.conn
+                        .request(self.toplevel, request::TOPLEVEL_UNSET_FULLSCREEN);
+                } else {
+                    // No output: the compositor chooses.
+                    self.conn
+                        .request(self.toplevel, request::TOPLEVEL_SET_FULLSCREEN)
+                        .uint(0);
+                }
+            }
+            Action::Go(nav) => self.navigate(nav),
+            Action::Pan(dx, dy) => self.view.pan(dx, dy),
+            Action::PanPage(dx, dy) => self.view.pan_page(dx, dy),
+            Action::ZoomIn => self.view.zoom_in(),
+            Action::ZoomOut => self.view.zoom_out(),
+            Action::Show(mode) => self.view.set_mode(mode),
+            Action::Centre => self.view.centre(),
+            Action::Rotate90 => self.view.rotate_90(),
+            Action::Rotate270 => self.view.rotate_270(),
+            Action::FlipHorizontal => self.view.flip_horizontal(),
+            Action::FlipVertical => self.view.flip_vertical(),
+            Action::Antialias => self.view.toggle_antialias(),
+        }
+    }
+
+    /// Buffer pixels per logical one, along each axis.
+    fn pixel_ratio(&self) -> (f64, f64) {
+        self.shown.map_or((1.0, 1.0), |s| {
+            let ratio = |b: u32, l: u32| f64::from(b) / f64::from(l);
+            (
+                ratio(s.size.buffer.0, s.size.logical.0),
+                ratio(s.size.buffer.1, s.size.logical.1),
+            )
+        })
+    }
+
+    pub(super) fn pointer_event(&mut self, e: Event) -> Result<(), Error> {
+        let (sx, sy) = self.pixel_ratio();
+        // Without frames every scroll event stands alone.
+        let framed = self.globals.seat.is_some_and(|s| s.version >= 5);
+        let Some(pointer) = &mut self.pointer else {
+            return Ok(());
+        };
+        let mut args = Args::new(&e.body);
+        match e.header.opcode {
+            event::POINTER_ENTER => {
+                pointer.serial = args.uint()?;
+                let _surface = args.uint()?;
+                pointer.at = (fixed(&mut args)?, fixed(&mut args)?);
+                pointer.dragging = false;
+                self.set_cursor(SHAPE_DEFAULT);
+            }
+            event::POINTER_LEAVE => {
+                pointer.dragging = false;
+                pointer.wheel = Wheel::default();
+            }
+            event::POINTER_MOTION => {
+                let _time = args.uint()?;
+                let at = (fixed(&mut args)?, fixed(&mut args)?);
+                let old = std::mem::replace(&mut pointer.at, at);
+                if pointer.dragging {
+                    self.view.drag((at.0 - old.0) * sx, (at.1 - old.1) * sy);
+                }
+            }
+            event::POINTER_BUTTON => {
+                let _serial = args.uint()?;
+                let _time = args.uint()?;
+                let button = args.uint()?;
+                let pressed = args.uint()? == PRESSED;
+                if pressed {
+                    trace!("button {button:#x} pressed");
+                }
+                if button == BTN_MIDDLE {
+                    pointer.dragging = pressed;
+                    self.set_cursor(if pressed {
+                        SHAPE_GRABBING
+                    } else {
+                        SHAPE_DEFAULT
+                    });
+                } else if button == BTN_LEFT && pressed {
+                    let x = pointer.at.0;
+                    let width = self.shown.map(|s| f64::from(s.size.logical.0));
+                    if let Some(action) = width.and_then(|w| input::click(x, w)) {
+                        self.act(action);
+                    }
+                }
+            }
+            event::POINTER_AXIS => {
+                let _time = args.uint()?;
+                if args.uint()? == AXIS_VERTICAL {
+                    pointer.wheel.axis(fixed(&mut args)?);
+                    if !framed {
+                        self.scroll(sx, sy);
+                    }
+                }
+            }
+            event::POINTER_FRAME => self.scroll(sx, sy),
+            event::POINTER_AXIS_STOP => {
+                let _time = args.uint()?;
+                if args.uint()? == AXIS_VERTICAL {
+                    pointer.wheel.stop();
+                }
+            }
+            event::POINTER_AXIS_DISCRETE => {
+                if args.uint()? == AXIS_VERTICAL {
+                    pointer.wheel.discrete(args.int()?);
+                }
+            }
+            event::POINTER_AXIS_VALUE120 => {
+                if args.uint()? == AXIS_VERTICAL {
+                    pointer.wheel.value120(args.int()?);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Zooms at the pointer by what the wheel moved.
+    fn scroll(&mut self, sx: f64, sy: f64) {
+        let Some(pointer) = &mut self.pointer else {
+            return;
+        };
+        let steps = pointer.wheel.frame();
+        let (x, y) = (pointer.at.0 * sx, pointer.at.1 * sy);
+        for _ in 0..steps.unsigned_abs() {
+            // Scrolling up zooms in.
+            if steps < 0 {
+                self.view.zoom_in_at(x, y);
+            } else {
+                self.view.zoom_out_at(x, y);
+            }
+        }
+    }
+
+    /// Compiles the keymap received last, if that is still to be done.
+    pub(super) fn load_keymap(&mut self) {
+        let Some((fd, size)) = self.keymap.take() else {
+            return;
+        };
+        let map = if size <= MAX_KEYMAP_SIZE {
+            Mapping::private(&fd, size as usize)
+        } else {
+            Err(std::io::Error::other("too large"))
+        };
+        match map {
+            Ok(map) => self.xkb = xkb::Keyboard::new(map.bytes()),
+            Err(e) => eprintln!("rivvc: cannot map the keymap: {e}"),
+        }
+        match &mut self.xkb {
+            Some(k) => k.update(self.modifiers),
+            None => eprintln!("rivvc: no usable keymap, keys will not work"),
+        }
+    }
+}

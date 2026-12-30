@@ -1,13 +1,19 @@
 //! The window: protocol state, drawing and the event loop.
 
+mod seat;
+
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
-use rivvc::decode::Image;
+use rivvc::browse::{Browser, Opened};
 use rivvc::render::{self, CpuRenderer, Renderer};
+use rivvc::repeat::Repeat;
+use rivvc::view::{Placement, View};
 
+use crate::action::Action;
 use crate::trace::{self, trace};
 use crate::wl::conn::{Conn, Event};
 use crate::wl::shm::Mapping;
@@ -25,19 +31,15 @@ const MAX_SCALE: u32 = 16;
 const MAX_BUFFERS: usize = 3;
 const MAX_KEYMAP_SIZE: u32 = 16 << 20;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;
-const SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 const DECORATION_SERVER_SIDE: u32 = 2;
 const STATE_MAXIMIZED: u32 = 1;
 const STATE_FULLSCREEN: u32 = 2;
 
-/// What the decoding thread produces.
-pub struct Picture {
-    pub title: String,
-    pub image: Image,
-}
+/// Longest file name put into the title, in characters.
+const MAX_TITLE: usize = 200;
 
 /// `None` if nothing could be decoded; the thread has said why.
-pub type Decoder = JoinHandle<Option<Picture>>;
+pub type Decoder = JoinHandle<Option<Opened>>;
 
 #[derive(Debug)]
 pub enum Error {
@@ -157,6 +159,7 @@ struct Globals {
     decoration: Option<Global>,
     viewporter: Option<Global>,
     fractional: Option<Global>,
+    cursor_shape: Option<Global>,
 }
 
 struct Output {
@@ -170,6 +173,15 @@ struct Output {
 struct Size {
     logical: (u32, u32),
     buffer: (u32, u32),
+}
+
+/// What the latest committed frame shows.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown {
+    size: Size,
+    /// `App::image_serial` at the time.
+    image: u64,
+    placement: Placement,
 }
 
 struct Buffer {
@@ -194,6 +206,7 @@ struct App {
     toplevel: u32,
     viewport: Option<u32>,
     keyboard: Option<u32>,
+    pointer: Option<seat::Pointer>,
 
     /// Latest `xdg_toplevel.configure`, applied by `xdg_surface.configure`.
     pending_size: (u32, u32),
@@ -204,6 +217,10 @@ struct App {
     window: Option<(u32, u32)>,
     /// The last one that was neither maximized nor fullscreen.
     floating: Option<(u32, u32)>,
+    /// The latest `xdg_toplevel.configure` said fullscreen.
+    fullscreen: bool,
+    /// What was last asked for, until a configure agrees.
+    fullscreen_asked: Option<bool>,
     ack: Option<u32>,
     preferred_fraction: Option<u32>,
     preferred_scale: Option<u32>,
@@ -211,13 +228,19 @@ struct App {
 
     buffers: Vec<Buffer>,
     frame: Option<u32>,
-    shown: Option<Size>,
+    shown: Option<Shown>,
 
     keymap: Option<(OwnedFd, u32)>,
     xkb: Option<xkb::Keyboard>,
     modifiers: xkb::Modifiers,
+    repeat: Repeat,
+    /// What the key being repeated does.
+    repeating: Action,
 
-    picture: Option<Picture>,
+    browser: Option<Browser>,
+    view: View,
+    /// Counts the images shown, to tell them apart.
+    image_serial: u64,
     renderer: CpuRenderer,
     quit: bool,
 }
@@ -240,11 +263,14 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
         toplevel: 0,
         viewport: None,
         keyboard: None,
+        pointer: None,
         pending_size: (0, 0),
         pending_fixed: false,
         bounds: (0, 0),
         window: None,
         floating: None,
+        fullscreen: false,
+        fullscreen_asked: None,
         ack: None,
         preferred_fraction: None,
         preferred_scale: None,
@@ -255,7 +281,11 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
         keymap: None,
         xkb: None,
         modifiers: xkb::Modifiers::default(),
-        picture: None,
+        repeat: Repeat::new(),
+        repeating: Action::Quit,
+        browser: None,
+        view: View::new(1, 1, 1, 1),
+        image_serial: 0,
         renderer: CpuRenderer,
         quit: false,
     };
@@ -281,9 +311,14 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
         if !open {
             return Err(Error::Disconnected);
         }
-        app.draw()?;
+        app.repeat_tick();
+        let drew = app.draw()?;
         if let Err(e) = app.conn.flush() {
             return Err(app.write_error(e));
+        }
+        // Lets the preloading start.
+        if drew && let Some(browser) = &mut app.browser {
+            browser.drawn();
         }
         // Spawning the render threads while the compositor works on our first
         // requests keeps it off the path to the first frame.
@@ -303,9 +338,11 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
             revents: 0,
         };
         let decode_fd = decoder.as_ref().map_or(-1, |(_, s)| s.as_raw_fd());
-        let mut fds = [watch(app.conn.fd()), watch(decode_fd)];
+        let browser_fd = app.browser.as_ref().map_or(-1, Browser::fd);
+        let mut fds = [watch(app.conn.fd()), watch(decode_fd), watch(browser_fd)];
+        let timeout = app.repeat.poll_timeout(Instant::now());
         // SAFETY: a valid array of the given length; negative fds are ignored.
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } < 0 {
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -315,9 +352,13 @@ pub fn run(conn: Conn, decoder: Decoder, decoded: UnixStream) -> Result<(), Erro
         if fds[1].revents != 0
             && let Some((thread, _)) = decoder.take()
         {
-            let picture = thread.join().ok().flatten().ok_or(Error::NoImage)?;
-            app.picture = Some(picture);
-            app.set_title();
+            let opened = thread.join().ok().flatten().ok_or(Error::NoImage)?;
+            let browser = Browser::new(opened).map_err(|e| Error::Io("cannot browse", e))?;
+            app.browser = Some(browser);
+            app.image_changed();
+        }
+        if fds[2].revents != 0 && app.browser.as_mut().is_some_and(Browser::process) {
+            app.image_changed();
         }
         if fds[0].revents != 0 {
             open = app
@@ -413,10 +454,11 @@ impl App {
                 let h = args.int()?.max(0) as u32;
                 self.pending_size = (w, h);
                 let (states, _) = args.array()?.as_chunks();
-                self.pending_fixed = states.iter().any(|&s| {
-                    let state = u32::from_ne_bytes(s);
-                    state == STATE_MAXIMIZED || state == STATE_FULLSCREEN
-                });
+                let has = |state: u32| states.iter().any(|&s| u32::from_ne_bytes(s) == state);
+                self.fullscreen = has(STATE_FULLSCREEN);
+                // Otherwise it answers an earlier request, and one is to come.
+                self.fullscreen_asked.take_if(|a| *a == self.fullscreen);
+                self.pending_fixed = self.fullscreen || has(STATE_MAXIMIZED);
             }
             (Interface::Toplevel, event::TOPLEVEL_CONFIGURE_BOUNDS) => {
                 let w = args.int()?.max(0) as u32;
@@ -475,42 +517,14 @@ impl App {
                 }
                 // Do not sit on the memory of an outgrown buffer.
                 if let Some(shown) = self.shown {
-                    self.destroy_stale_buffers(shown.buffer);
+                    self.destroy_stale_buffers(shown.size.buffer);
                 }
             }
             (Interface::Seat, event::SEAT_CAPABILITIES) => {
                 self.capabilities(args.uint()?);
             }
-            (Interface::Keyboard, event::KEYBOARD_KEYMAP) => {
-                let format = args.uint()?;
-                let size = args.uint()?;
-                self.xkb = None;
-                // 1 is xkb_v1, the only format with text in it.
-                self.keymap = e.fd.filter(|_| format == 1).map(|fd| (fd, size));
-            }
-            (Interface::Keyboard, event::KEYBOARD_MODIFIERS) => {
-                let _serial = args.uint()?;
-                self.modifiers = xkb::Modifiers {
-                    depressed: args.uint()?,
-                    latched: args.uint()?,
-                    locked: args.uint()?,
-                    group: args.uint()?,
-                };
-                if let Some(k) = &mut self.xkb {
-                    k.update(self.modifiers);
-                }
-            }
-            (Interface::Keyboard, event::KEYBOARD_KEY) => {
-                let _serial = args.uint()?;
-                let _time = args.uint()?;
-                let key = args.uint()?;
-                if args.uint()? == 1 {
-                    self.load_keymap();
-                    if self.xkb.as_ref().is_some_and(|k| k.sym(key) == xkb::KEY_Q) {
-                        self.quit = true;
-                    }
-                }
-            }
+            (Interface::Keyboard, _) => self.keyboard_event(e)?,
+            (Interface::Pointer, _) => self.pointer_event(e)?,
             _ => {}
         }
         Ok(())
@@ -535,11 +549,12 @@ impl App {
             (I::Compositor, 6),
             (I::Shm, 1),
             (I::WmBase, 6),
-            (I::Seat, 5),
+            (I::Seat, 8),
             (I::Output, 3),
             (I::DecorationManager, 1),
             (I::Viewporter, 1),
             (I::FractionalScaleManager, 1),
+            (I::CursorShapeManager, 1),
         ];
         let Some(&(kind, supported)) = wanted
             .iter()
@@ -556,6 +571,7 @@ impl App {
             I::DecorationManager => self.globals.decoration.is_some(),
             I::Viewporter => self.globals.viewporter.is_some(),
             I::FractionalScaleManager => self.globals.fractional.is_some(),
+            I::CursorShapeManager => self.globals.cursor_shape.is_some(),
             _ => false,
         };
         if taken || version == 0 {
@@ -570,6 +586,7 @@ impl App {
             I::DecorationManager => self.globals.decoration = global,
             I::Viewporter => self.globals.viewporter = global,
             I::FractionalScaleManager => self.globals.fractional = global,
+            I::CursorShapeManager => self.globals.cursor_shape = global,
             _ => self.outputs.extend(global.map(|global| Output {
                 global,
                 scale: 1,
@@ -589,47 +606,6 @@ impl App {
         if self.globals.seat.is_some_and(|s| s.name == name) {
             self.capabilities(0);
             self.globals.seat = None;
-        }
-    }
-
-    fn capabilities(&mut self, capabilities: u32) {
-        let Some(seat) = self.globals.seat else {
-            return;
-        };
-        let has_keyboard = capabilities & SEAT_CAPABILITY_KEYBOARD != 0;
-        if has_keyboard && self.keyboard.is_none() {
-            let id = self.objects.create(Interface::Keyboard);
-            self.conn
-                .request(seat.id, request::SEAT_GET_KEYBOARD)
-                .uint(id);
-            self.keyboard = Some(id);
-        } else if !has_keyboard && let Some(id) = self.keyboard.take() {
-            if seat.version >= 3 {
-                self.conn.request(id, request::KEYBOARD_RELEASE);
-            }
-            self.objects.destroy(id);
-            self.keymap = None;
-            self.xkb = None;
-        }
-    }
-
-    /// Compiles the keymap received last, if that is still to be done.
-    fn load_keymap(&mut self) {
-        let Some((fd, size)) = self.keymap.take() else {
-            return;
-        };
-        let map = if size <= MAX_KEYMAP_SIZE {
-            Mapping::private(&fd, size as usize)
-        } else {
-            Err(io::Error::other("too large"))
-        };
-        match map {
-            Ok(map) => self.xkb = xkb::Keyboard::new(map.bytes()),
-            Err(e) => eprintln!("rivvc: cannot map the keymap: {e}"),
-        }
-        match &mut self.xkb {
-            Some(k) => k.update(self.modifiers),
-            None => eprintln!("rivvc: no usable keymap, keys will not work"),
         }
     }
 
@@ -701,10 +677,29 @@ impl App {
         if self.toplevel == 0 {
             return;
         }
-        let title = self.picture.as_ref().map_or("rivvc", |p| &p.title);
+        let title = self.browser.as_ref().map_or_else(
+            || "rivvc".to_owned(),
+            |b| {
+                // Keeps the title within a protocol message.
+                let name = b.name().to_string_lossy();
+                let name: String = name.chars().take(MAX_TITLE).collect();
+                format!("{name} - rivvc")
+            },
+        );
         self.conn
             .request(self.toplevel, request::TOPLEVEL_SET_TITLE)
-            .string(title);
+            .string(&title);
+    }
+
+    /// The browser shows another image than before.
+    fn image_changed(&mut self) {
+        let Some(browser) = &self.browser else {
+            return;
+        };
+        let image = browser.image();
+        self.view.set_image(image.width, image.height);
+        self.image_serial += 1;
+        self.set_title();
     }
 
     /// Scale in 120ths: what the compositor prefers or, before it has said so,
@@ -752,36 +747,51 @@ impl App {
     }
 
     /// Commits a new frame if something changed and the compositor is ready.
-    fn draw(&mut self) -> Result<(), Error> {
-        if self.picture.is_none() {
-            return Ok(());
+    /// Returns true if it did.
+    fn draw(&mut self) -> Result<bool, Error> {
+        if self.browser.is_none() {
+            return Ok(false);
         }
         let Some(size) = self.target()? else {
-            return Ok(());
+            return Ok(false);
         };
-        if self.shown == Some(size) {
+        let (w, h) = size.buffer;
+        self.view.set_window(w, h);
+        let next = Shown {
+            size,
+            image: self.image_serial,
+            placement: self.view.placement(),
+        };
+        if self.shown == Some(next) {
             if self.ack.is_some() {
                 self.ack_configure();
                 self.conn.request(self.surface, request::SURFACE_COMMIT);
             }
-            return Ok(());
+            return Ok(false);
         }
         if self.frame.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(index) = self.free_buffer(size.buffer)? else {
-            return Ok(());
+            return Ok(false);
         };
-        let Some(picture) = &self.picture else {
-            return Ok(());
+        let Some(browser) = &self.browser else {
+            return Ok(false);
         };
-        let (w, h) = size.buffer;
         let scale = self.scale();
         let buffer = &mut self.buffers[index];
         let start = if trace::enabled() { trace::now() } else { 0 };
         trace!("render start {w}x{h}, scale {scale}/120");
-        self.renderer
-            .render_fit(&picture.image, buffer.map.pixels_mut(), w, h, BACKGROUND);
+        let levels = browser.levels().map_or(&[][..], |l| l.as_slice());
+        self.renderer.render(
+            browser.image(),
+            levels,
+            &next.placement,
+            buffer.map.pixels_mut(),
+            w,
+            h,
+            BACKGROUND,
+        );
         trace!(
             "render end {w}x{h}, {:.3} ms",
             (trace::now() - start) as f64 / 1e6
@@ -830,8 +840,14 @@ impl App {
         if self.shown.is_none() {
             trace!("first commit");
         }
-        self.shown = Some(size);
-        Ok(())
+        trace!(
+            "commit {:?}",
+            self.browser
+                .as_ref()
+                .map_or_else(Default::default, Browser::name)
+        );
+        self.shown = Some(next);
+        Ok(true)
     }
 
     /// Destroys the released buffers that are not of `size`.

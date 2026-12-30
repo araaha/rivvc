@@ -85,7 +85,9 @@ fn list_dir(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     result
 }
 
-/// Byte-wise comparison where runs of ASCII digits compare by numeric value.
+/// Natural order: runs of ASCII digits compare by numeric value and other
+/// characters by their lowercase form. Bytes that are not UTF-8 sort after all
+/// characters. Names that are equal that way are ordered by their bytes.
 pub fn natural_cmp(a: &[u8], b: &[u8]) -> Ordering {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -99,15 +101,37 @@ pub fn natural_cmp(a: &[u8], b: &[u8]) -> Ordering {
             if order != Ordering::Equal {
                 return order;
             }
-        } else if a[i] != b[j] {
-            return a[i].cmp(&b[j]);
         } else {
-            i += 1;
-            j += 1;
+            let (x, n) = folded(&a[i..]);
+            let (y, m) = folded(&b[j..]);
+            if x != y {
+                return x.cmp(&y);
+            }
+            i += n;
+            j += m;
         }
     }
-    // Names differing only in leading zeros still need a stable order.
-    (a.len() - i).cmp(&(b.len() - j)).then_with(|| a.cmp(b))
+    (i < a.len()).cmp(&(j < b.len())).then_with(|| a.cmp(b))
+}
+
+/// The sort key of the character at the start of `s`, which must not be empty,
+/// and its length in bytes.
+fn folded(s: &[u8]) -> (u32, usize) {
+    if s[0].is_ascii() {
+        return (u32::from(s[0].to_ascii_lowercase()), 1);
+    }
+    let head = &s[..s.len().min(4)];
+    let first = head
+        .utf8_chunks()
+        .next()
+        .and_then(|c| c.valid().chars().next());
+    match first {
+        Some(c) => {
+            let lower = c.to_lowercase().next().unwrap_or(c);
+            (u32::from(lower), c.len_utf8())
+        }
+        None => (u32::from(char::MAX) + 1 + u32::from(s[0]), 1),
+    }
 }
 
 fn digits(s: &[u8]) -> &[u8] {
@@ -144,6 +168,27 @@ mod tests {
             b"\xff1",
             b"\xff2",
             b"\xff10",
+        ];
+        let mut shuffled = want.clone();
+        shuffled.reverse();
+        assert_eq!(sorted(shuffled), want);
+    }
+
+    #[test]
+    fn case_is_ignored_except_to_break_ties() {
+        let want: Vec<&[u8]> = vec![
+            b"A1.png",
+            b"a1.png",
+            b"a2.png",
+            b"B1.png",
+            b"b01.png",
+            b"c",
+            b"C2",
+            "\u{c4}1".as_bytes(),
+            "\u{e4}2".as_bytes(),
+            "\u{c4}3".as_bytes(),
+            b"\xc3",
+            b"\xff",
         ];
         let mut shuffled = want.clone();
         shuffled.reverse();

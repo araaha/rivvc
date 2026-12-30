@@ -62,17 +62,29 @@ impl Reader {
     }
 }
 
-pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+/// Reads everything up to the pixel data. The reader must not outlive `data`.
+/// libpng keeps the address of the image, hence the box.
+fn begin(data: &[u8]) -> Result<Box<Reader>, DecodeError> {
     // SAFETY: integers and a pointer, which libpng requires to start as zero.
-    let mut reader = Reader(unsafe { std::mem::zeroed() });
+    let mut reader = Box::new(Reader(unsafe { std::mem::zeroed() }));
     reader.0.version = IMAGE_VERSION;
-    // SAFETY: `data` outlives the reader, which is dropped within this call.
+    // SAFETY: `data` outlives the reader, which the callers drop before it.
     let ok = unsafe {
         png_image_begin_read_from_memory(&mut reader.0, data.as_ptr().cast(), data.len())
     };
     if ok == 0 {
         return Err(reader.error());
     }
+    Ok(reader)
+}
+
+pub(super) fn dimensions(data: &[u8]) -> Result<(u32, u32), DecodeError> {
+    let reader = begin(data)?;
+    Ok((reader.0.width, reader.0.height))
+}
+
+pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+    let mut reader = begin(data)?;
     let (width, height) = (reader.0.width, reader.0.height);
     let len = pixel_count(Format::Png, width, height)?;
     let stride = i32::try_from(u64::from(width) * 4).map_err(|_| DecodeError::TooLarge)?;

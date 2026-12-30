@@ -3,9 +3,13 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::NonNull;
 
-pub const KEY_Q: u32 = 0x71;
-
 const KEYMAP_FORMAT_TEXT_V1: c_int = 1;
+
+/// Bits of the real modifiers, the same in every keymap.
+const LOCK: u32 = 1 << 1;
+const CONTROL: u32 = 1 << 2;
+const MOD1: u32 = 1 << 3;
+const MOD4: u32 = 1 << 6;
 
 #[link(name = "xkbcommon")]
 unsafe extern "C" {
@@ -42,6 +46,20 @@ pub struct Modifiers {
     pub group: u32,
 }
 
+impl Modifiers {
+    fn effective(self) -> u32 {
+        self.depressed | self.latched | self.locked
+    }
+
+    pub fn control(self) -> bool {
+        self.effective() & CONTROL != 0
+    }
+
+    pub fn alt_or_super(self) -> bool {
+        self.effective() & (MOD1 | MOD4) != 0
+    }
+}
+
 /// A compiled keymap and its modifier state.
 pub struct Keyboard {
     state: NonNull<c_void>,
@@ -76,14 +94,15 @@ impl Keyboard {
         }
     }
 
+    /// Caps Lock is left out: bindings tell `q` from `Q` by Shift alone.
     pub fn update(&mut self, m: Modifiers) {
         // SAFETY: `state` is live.
         unsafe {
             xkb_state_update_mask(
                 self.state.as_ptr(),
-                m.depressed,
-                m.latched,
-                m.locked,
+                m.depressed & !LOCK,
+                m.latched & !LOCK,
+                m.locked & !LOCK,
                 0,
                 0,
                 m.group,

@@ -45,8 +45,22 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
-    let mut r = Reader(data);
+/// What precedes the pixel data of the first image.
+struct Header<'a> {
+    /// The canvas.
+    width: u32,
+    height: u32,
+    /// The frame on it.
+    left: usize,
+    top: usize,
+    w: u32,
+    h: u32,
+    packed: u8,
+    palette: &'a [u8],
+    transparent: Option<u8>,
+}
+
+fn header<'a>(r: &mut Reader<'a>) -> Result<Header<'a>, DecodeError> {
     r.take(6)?;
     let screen_w = r.word()?;
     let screen_h = r.word()?;
@@ -80,7 +94,6 @@ pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
         .palette(packed)?
         .or(global)
         .ok_or_else(|| corrupt("no colour table"))?;
-    let frame_len = pixel_count(Format::Gif, w, h)?;
     // Some files leave the screen size at zero; use the frame's extent then.
     let width = if screen_w == 0 {
         left as u32 + w
@@ -92,6 +105,38 @@ pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
     } else {
         screen_h
     };
+    Ok(Header {
+        width,
+        height,
+        left,
+        top,
+        w,
+        h,
+        packed,
+        palette,
+        transparent,
+    })
+}
+
+pub(super) fn dimensions(data: &[u8]) -> Result<(u32, u32), DecodeError> {
+    let header = header(&mut Reader(data))?;
+    Ok((header.width, header.height))
+}
+
+pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+    let mut r = Reader(data);
+    let Header {
+        width,
+        height,
+        left,
+        top,
+        w,
+        h,
+        packed,
+        palette,
+        transparent,
+    } = header(&mut r)?;
+    let frame_len = pixel_count(Format::Gif, w, h)?;
     let len = pixel_count(Format::Gif, width, height)?;
     debug_assert!(len <= MAX_PIXELS);
 
