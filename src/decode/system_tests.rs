@@ -546,6 +546,96 @@ fn damaged_files_are_not_a_panic() {
     }
 }
 
+#[test]
+fn probing_reads_headers_only() {
+    let size = |data| dimensions(data);
+    if installed(AVIF_QUAD) {
+        assert_eq!(size(AVIF_QUAD), Some((16, 8)));
+        // As stored: the decoded image is turned.
+        let stored = size(AVIF_IROT).unwrap();
+        let img = decode(AVIF_IROT);
+        assert_eq!(stored, (img.height, img.width));
+        let peak = |data| probe(data).unwrap().peak_bytes;
+        assert_eq!(peak(AVIF_QUAD), 16 * 8 * 32);
+        assert!(peak(AVIF_D10) > 4 * peak(AVIF_GRAY) / 3);
+        assert_eq!(size(&AVIF_QUAD[..40]), None);
+    }
+    if installed(JXL_QUAD) {
+        assert_eq!(size(JXL_QUAD), Some((16, 8)));
+        // Upright already.
+        assert_eq!(size(JXL_O6), Some((8, 16)));
+        assert_eq!(probe(JXL_BOX).unwrap().peak_bytes, 16 * 8 * 64);
+        assert_eq!(size(&JXL_QUAD[..3]), None);
+    }
+    assert_eq!(probe(SVG_QUAD), None);
+}
+
+#[test]
+fn thumbnail_decodes_give_the_same_pixels() {
+    for data in [AVIF_BOTH, AVIF_CLAP, AVIF_ALPHA, JXL_ALPHA, JXL_O6] {
+        if installed(data) {
+            assert_eq!(decode_bytes_thumb(data, 4).unwrap(), decode(data));
+        }
+    }
+}
+
+/// Thumbnail decodes start no threads, however many run at once, and others
+/// share the cores. Runs itself in a new process, to count only its own.
+#[test]
+fn threads_stay_bounded() {
+    const NAME: &str = "decode::system_tests::threads_stay_bounded";
+    const CHILD: &str = "RIVVC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--quiet", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    const CALLERS: usize = 8;
+    let cores = threads::cores();
+    let count = || std::fs::read_dir("/proc/self/task").unwrap().count();
+    // The most threads there are while `callers` decode `data` over and over.
+    let most = |data: &[u8], callers: usize, decode: &(dyn Fn(&[u8]) + Sync)| {
+        thread::scope(|scope| {
+            let running: Vec<_> = (0..callers)
+                .map(|_| scope.spawn(|| (0..100).for_each(|_| decode(data))))
+                .collect();
+            let mut most = 0;
+            while !running.iter().all(|r| r.is_finished()) {
+                most = most.max(count());
+            }
+            most
+        })
+    };
+    let thumb = |data: &[u8]| drop(decode_bytes_thumb(data, 4).unwrap());
+    let full = |data: &[u8]| drop(decode_bytes(data).unwrap());
+    for data in [AVIF_QUAD, JXL_QUAD] {
+        if !installed(data) {
+            continue;
+        }
+        let before = count();
+        let thumbs = most(data, CALLERS, &thumb);
+        let alone = most(data, 1, &full);
+        let together = most(data, CALLERS, &full);
+        let format = sniff(data).unwrap();
+        println!(
+            "{format}: {before} threads before; {thumbs} thumbnailing, {alone} for one decode, {together} for {CALLERS}"
+        );
+        assert!(thumbs <= before + CALLERS);
+        // Each takes the cores divided by those running when it starts.
+        let shares: usize = (1..=CALLERS).map(|n| (cores / n).max(1)).sum();
+        // libavif has as many again for converting the colours.
+        let pools = if format == Format::Avif { 2 } else { 1 };
+        assert!(together <= before + CALLERS + pools * shares);
+        if cores > 2 {
+            assert!(alone > before + 2);
+        }
+    }
+}
+
 /// The libraries are only loaded when their format is met. Runs itself in a new
 /// process, where no other test can have loaded them.
 #[test]

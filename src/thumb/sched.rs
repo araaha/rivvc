@@ -299,6 +299,7 @@ impl Drop for Reserved<'_> {
 }
 
 /// Roughly what decoding `data` for a thumbnail takes, going by its header.
+/// AVIF and JPEG XL include the library's own memory.
 fn decode_cost(data: &[u8]) -> u64 {
     let le = |at: usize, n: usize| {
         data.get(at..at + n)
@@ -320,11 +321,13 @@ fn decode_cost(data: &[u8]) -> u64 {
             _ => None,
         },
         Some(Format::Jpeg) => return data.len() as u64 + jpeg_cost(data),
-        // Not probed: assume the largest, so that these decode alone.
-        Some(Format::Svg | Format::Avif | Format::Jxl) => {
-            return data.len() as u64 + decode::MAX_PIXELS as u64 * 4;
+        Some(Format::Avif | Format::Jxl) => {
+            // Without headers the decode fails, at little cost.
+            let peak = decode::probe(data).map_or(0, |p| p.peak_bytes);
+            return data.len() as u64 + peak;
         }
-        None => return data.len() as u64,
+        // Not decoded here.
+        Some(Format::Svg) | None => return data.len() as u64,
     };
     // Unreadable headers go by the file size.
     let pixels = size.map_or(data.len() as u64, |(w, h)| w.saturating_mul(h));
@@ -1101,5 +1104,8 @@ mod tests {
         });
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x10\0\0\0\x10\0";
         assert_eq!(decode_cost(png), png.len() as u64 + (4096 * 4096 * 4));
+        // Unreadable AVIF and JPEG XL fail at once: no need to decode alone.
+        let jxl = b"\xff\x0a";
+        assert_eq!(decode_cost(jxl), jxl.len() as u64);
     }
 }

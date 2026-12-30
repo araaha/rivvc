@@ -8,12 +8,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::dl::{Library, functions};
 use super::{
-    DecodeError, Format, Image, clamp_to_alpha, is_opaque, pixel_count, premultiply, zeroed,
+    DecodeError, Format, Image, clamp_to_alpha, is_opaque, pixel_count, premultiply, threads,
+    zeroed,
 };
 use crate::par;
 
 pub(super) mod anim;
 
+/// Estimated peak bytes per pixel of a still decode, ours and the library's: up
+/// to 54 (progressive lossy; others under 18) measured with libjxl 0.13 on
+/// 2000x2000 files, lossless and lossy, 8 and 16 bits, with alpha, plus a
+/// margin.
+const STILL_BYTES_PER_PIXEL: u64 = 64;
 const TYPE_UINT8: c_int = 2;
 const NATIVE_ENDIAN: c_int = 0;
 const SUCCESS: c_int = 0;
@@ -181,33 +187,18 @@ fn check(status: c_int) -> Result<(), DecodeError> {
     }
 }
 
-pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
-    let api = api()?;
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+/// A new decoder reporting `events` for `data`, which the caller must keep
+/// unchanged while the decoder lives.
+fn create<'a>(api: &'a Api, data: &[u8], events: c_int) -> Result<Decoder<'a>, DecodeError> {
     // SAFETY: the default memory manager.
     let dec = unsafe { (api.dec.JxlDecoderCreate)(ptr::null()) };
     if dec.is_null() {
         return Err(DecodeError::OutOfMemory);
     }
-    // SAFETY: as above.
-    let runner = unsafe { (api.threads.JxlThreadParallelRunnerCreate)(ptr::null(), workers) };
-    if runner.is_null() {
-        // SAFETY: not yet owned by a guard.
-        unsafe { (api.dec.JxlDecoderDestroy)(dec) };
-        return Err(DecodeError::OutOfMemory);
-    }
-    // Declared before the decoder's guard, so destroyed after it.
-    let pool = Threadpool(api, runner);
     let dec = Decoder(api, dec);
-    // SAFETY: a new decoder; the runner and `data` outlive it.
+    // SAFETY: a new decoder; see above for `data`.
     unsafe {
-        check((api.dec.JxlDecoderSetParallelRunner)(
-            dec.1, api.runner, pool.1,
-        ))?;
-        check((api.dec.JxlDecoderSubscribeEvents)(
-            dec.1,
-            BASIC_INFO | COLOR_ENCODING | FULL_IMAGE,
-        ))?;
+        check((api.dec.JxlDecoderSubscribeEvents)(dec.1, events))?;
         check((api.dec.JxlDecoderSetInput)(
             dec.1,
             data.as_ptr(),
@@ -215,10 +206,50 @@ pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
         ))?;
         (api.dec.JxlDecoderCloseInput)(dec.1);
     }
-    first_frame(&dec)
+    Ok(dec)
 }
 
-fn first_frame(dec: &Decoder) -> Result<Image, DecodeError> {
+/// The upright size and the peak bytes per pixel, from the basic info alone.
+pub(super) fn probe(data: &[u8]) -> Result<(u32, u32, u64), DecodeError> {
+    let api = api()?;
+    // `data` outlives the decoder, which is dropped on return.
+    let dec = create(api, data, BASIC_INFO)?;
+    // SAFETY: the input is still alive.
+    if unsafe { (api.dec.JxlDecoderProcessInput)(dec.1) } != BASIC_INFO {
+        return Err(corrupt("no image"));
+    }
+    // SAFETY: integers and floats; all zeroes is a valid value.
+    let mut info: BasicInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: the struct is at least as large as the library's.
+    check(unsafe { (api.dec.JxlDecoderGetBasicInfo)(dec.1, &mut info) })?;
+    Ok((info.xsize, info.ysize, STILL_BYTES_PER_PIXEL))
+}
+
+pub(super) fn decode(data: &[u8], parallel: bool) -> Result<Image, DecodeError> {
+    let api = api()?;
+    let share = parallel.then(threads::share);
+    let workers = share.as_ref().map_or(1, |s| s.threads);
+    // Without a runner the library works on the calling thread alone.
+    let pool = if workers > 1 {
+        // SAFETY: the default memory manager.
+        let runner = unsafe { (api.threads.JxlThreadParallelRunnerCreate)(ptr::null(), workers) };
+        if runner.is_null() {
+            return Err(DecodeError::OutOfMemory);
+        }
+        Some(Threadpool(api, runner))
+    } else {
+        None
+    };
+    // Declared after the pool, so destroyed before it. `data` outlives it.
+    let dec = create(api, data, BASIC_INFO | COLOR_ENCODING | FULL_IMAGE)?;
+    if let Some(pool) = &pool {
+        // SAFETY: a new decoder; the runner outlives it.
+        check(unsafe { (api.dec.JxlDecoderSetParallelRunner)(dec.1, api.runner, pool.1) })?;
+    }
+    first_frame(&dec, parallel)
+}
+
+fn first_frame(dec: &Decoder, parallel: bool) -> Result<Image, DecodeError> {
     let (api, raw) = (dec.0, dec.1);
     // RGBA in memory, also for grayscale images.
     let format = PixelFormat {
@@ -283,7 +314,8 @@ fn first_frame(dec: &Decoder) -> Result<Image, DecodeError> {
     }
     let has_alpha = info.alpha_bits != 0;
     let straight = has_alpha && info.alpha_premultiplied == 0;
-    let opaque = to_argb(&mut pixels, info.xsize as usize, has_alpha, straight);
+    let width = info.xsize as usize;
+    let opaque = to_argb(&mut pixels, width, has_alpha, straight, parallel);
     Ok(Image {
         width: info.xsize,
         height: info.ysize,
@@ -294,9 +326,16 @@ fn first_frame(dec: &Decoder) -> Result<Image, DecodeError> {
 
 /// Turns RGBA bytes into premultiplied 0xAARRGGBB; returns whether all pixels
 /// are opaque.
-fn to_argb(pixels: &mut [u32], width: usize, has_alpha: bool, straight: bool) -> bool {
+fn to_argb(
+    pixels: &mut [u32],
+    width: usize,
+    has_alpha: bool,
+    straight: bool,
+    parallel: bool,
+) -> bool {
     let opaque = AtomicBool::new(true);
-    par::for_rows(pixels, width, pixels.len() > 1 << 18, |_, band| {
+    let parallel = parallel && pixels.len() > 1 << 18;
+    par::for_rows(pixels, width, parallel, |_, band| {
         for p in &mut *band {
             // 0xAABBGGRR on a little-endian machine.
             let v = u32::from_le(*p);

@@ -49,6 +49,13 @@ fn pixels(name: &str) -> usize {
     })
 }
 
+/// The peak memory of the fake decode: that of the image, or `n` for a name
+/// ending in `-pn`.
+fn peak(name: &str) -> u64 {
+    name.split_once("-p")
+        .map_or(pixels(name) as u64 * 4, |(_, n)| n.parse().unwrap())
+}
+
 fn fake(path: &Path) -> Result<Image, DecodeError> {
     let name = path.to_str().unwrap();
     assert!(!name.ends_with("panic"), "as asked");
@@ -94,10 +101,14 @@ fn fixture_of(paths: Vec<PathBuf>, budget: usize, limit: usize) -> Fixture {
     };
     let loader = Loader {
         read: Box::new(|path| Ok(path.to_str().unwrap().into())),
-        dimensions: Box::new(|data| {
+        probe: Box::new(|data| {
             let name = name(data).to_str().unwrap();
             let len = pixels(name);
-            (!name.ends_with("-unprobed")).then_some((len as u32, 1))
+            (!name.ends_with("-unprobed")).then_some(Probe {
+                width: len as u32,
+                height: 1,
+                peak_bytes: peak(name),
+            })
         }),
         decode,
     };
@@ -511,4 +522,21 @@ fn a_removed_file_followed_by_broken_ones_gives_way_to_an_earlier_one() {
         }
         assert_eq!(f.browser.image().pixels[0], 0, "pending: {pending}");
     }
+}
+
+#[test]
+fn a_decode_needing_much_working_memory_is_preloaded_only_with_room_for_it() {
+    // 1 takes five images' worth of memory to decode, though one to keep.
+    let paths = named(&["0", "1-p200", "2"]);
+    let mut f = fixture_of(paths.clone(), 4 * SIZE, 2);
+    f.browser.drawn();
+    f.settle();
+    assert_eq!(f.cached(), [0, 2]);
+    assert_eq!(f.started(), [2]);
+    // Asked for, it is decoded all the same.
+    assert_eq!(f.go(Nav::Next), 1);
+    let mut f = fixture_of(paths, 7 * SIZE, 2);
+    f.browser.drawn();
+    f.settle();
+    assert_eq!(f.cached(), [0, 1, 2]);
 }

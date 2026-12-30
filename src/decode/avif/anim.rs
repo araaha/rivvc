@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::{Avif, Decoder, Handle, TRANSFORM_IMIR, TRANSFORM_IROT, api, check, convert, create};
 use crate::decode::anim::{Parts, Source, check_limit};
 use crate::decode::dl::{Library, functions};
-use crate::decode::{DecodeError, Format, pixel_count};
+use crate::decode::{DecodeError, Format, pixel_count, threads};
 
 /// Estimated peak bytes per pixel while playing, ours, libavif's and the
 /// codec's: up to 44 (8 bits) and 82 (10 and 12 bits) measured with libavif
@@ -117,7 +117,8 @@ pub(in crate::decode) fn open(data: &[u8], limit: usize) -> Result<Option<Parts>
         return Ok(None);
     };
     // `data` outlives the decoder: `Animation` keeps it unchanged.
-    let (decoder, threads) = create(api, data)?;
+    let threads = threads::cores() as c_int;
+    let decoder = create(api, data, threads)?;
     let mut player = Player {
         api,
         rewinding,

@@ -11,6 +11,7 @@ mod jxl;
 mod png;
 mod sniff;
 mod svg;
+mod threads;
 mod webp;
 
 use std::alloc::{Layout, alloc_zeroed};
@@ -84,43 +85,71 @@ pub fn decode_file(path: &Path) -> Result<Image, DecodeError> {
     decode_bytes(&read_file(path)?)
 }
 
-/// The size of the image, from its headers alone: no pixels are decoded or
-/// allocated. Width and height are as stored, so EXIF orientation may swap
-/// them. `None` if decoding would fail for want of a usable size, and for SVG,
-/// AVIF and JPEG XL, which are not probed.
-pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    let format = sniff(data)?;
-    let (width, height) = match format {
-        Format::Png => png::dimensions(data),
-        Format::Jpeg => jpeg::dimensions(data),
-        Format::Gif => gif::dimensions(data),
-        Format::Webp => webp::dimensions(data),
-        Format::Svg | Format::Avif | Format::Jxl => return None,
-    }
-    .ok()?;
-    pixel_count(format, width, height).ok()?;
-    Some((width, height))
+/// What the headers of a file say about decoding it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probe {
+    pub width: u32,
+    pub height: u32,
+    /// Roughly the most memory that decoding takes, the image included and the
+    /// file not. For AVIF and JPEG XL it is mostly the library's own.
+    pub peak_bytes: u64,
 }
 
-/// Decodes an image held in memory.
+/// Reads the headers alone: no pixels are decoded or allocated. Width and
+/// height are as stored, so EXIF orientation, or the rotation and cropping of
+/// AVIF, may change them; those of JPEG XL are upright already. `None` if
+/// decoding would fail for want of a usable size, and for SVG.
+pub fn probe(data: &[u8]) -> Option<Probe> {
+    let format = sniff(data)?;
+    let rgba = |size: Result<(u32, u32), DecodeError>| size.map(|(w, h)| (w, h, 4));
+    let (width, height, per_pixel) = match format {
+        Format::Png => rgba(png::dimensions(data)),
+        Format::Jpeg => rgba(jpeg::dimensions(data)),
+        Format::Gif => rgba(gif::dimensions(data)),
+        Format::Webp => rgba(webp::dimensions(data)),
+        Format::Avif => avif::probe(data),
+        Format::Jxl => jxl::probe(data),
+        Format::Svg => return None,
+    }
+    .ok()?;
+    let pixels = pixel_count(format, width, height).ok()?;
+    Some(Probe {
+        width,
+        height,
+        peak_bytes: (pixels as u64).saturating_mul(per_pixel),
+    })
+}
+
+/// The size from [`probe`].
+pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    probe(data).map(|p| (p.width, p.height))
+}
+
+/// Decodes an image held in memory. AVIF and JPEG XL use threads: all cores
+/// for one image, and a part of them each when several are decoded at once.
 pub fn decode_bytes(data: &[u8]) -> Result<Image, DecodeError> {
+    decode_with(data, true)
+}
+
+fn decode_with(data: &[u8], parallel: bool) -> Result<Image, DecodeError> {
     match sniff(data).ok_or(DecodeError::UnknownFormat)? {
         Format::Png => png::decode(data),
         Format::Jpeg => jpeg::decode(data, None),
         Format::Gif => gif::decode(data),
         Format::Webp => webp::decode(data),
         Format::Svg => svg::decode(data),
-        Format::Avif => avif::decode(data),
-        Format::Jxl => jxl::decode(data),
+        Format::Avif => avif::decode(data, parallel),
+        Format::Jxl => jxl::decode(data, parallel),
     }
 }
 
 /// [`decode_bytes`] for thumbnails: a JPEG is decoded at the smallest scale
-/// whose longer side is still at least `min_long_side`.
+/// whose longer side is still at least `min_long_side`, and no threads are
+/// started, as many of these run at once.
 pub fn decode_bytes_thumb(data: &[u8], min_long_side: u32) -> Result<Image, DecodeError> {
     match sniff(data) {
         Some(Format::Jpeg) => jpeg::decode(data, Some(min_long_side)),
-        _ => decode_bytes(data),
+        _ => decode_with(data, false),
     }
 }
 

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 use crate::cache::{Cache, Value, levels_bytes};
-use crate::decode::{self, DecodeError, Image};
+use crate::decode::{self, DecodeError, Image, Probe};
 use crate::{files, render};
 
 /// Images decoded ahead in the direction of travel, and behind it.
@@ -25,14 +25,14 @@ const BEHIND: usize = 1;
 const URGENT_THREADS: usize = 2;
 
 type ReadFn = dyn Fn(&Path) -> Result<Vec<u8>, DecodeError> + Send + Sync;
-type DimensionsFn = dyn Fn(&[u8]) -> Option<(u32, u32)> + Send + Sync;
+type ProbeFn = dyn Fn(&[u8]) -> Option<Probe> + Send + Sync;
 type DecodeFn = dyn Fn(&[u8]) -> Result<Image, DecodeError> + Send + Sync;
 
 /// How files are loaded, in steps, so that the size is known and room made
 /// before there are any pixels.
 struct Loader {
     read: Box<ReadFn>,
-    dimensions: Box<DimensionsFn>,
+    probe: Box<ProbeFn>,
     decode: Box<DecodeFn>,
 }
 
@@ -157,11 +157,17 @@ impl Job {
     }
 }
 
+/// Bytes to set aside to decode a file and keep the image.
+fn reservation(probe: Probe) -> usize {
+    let peak = usize::try_from(probe.peak_bytes).unwrap_or(usize::MAX);
+    needed((probe.width, probe.height)).max(peak)
+}
+
 /// A file that has been read and waits to be admitted.
 struct Loaded {
     index: usize,
     data: Vec<u8>,
-    dimensions: Option<(u32, u32)>,
+    probe: Option<Probe>,
 }
 
 enum Done {
@@ -249,15 +255,11 @@ impl Shared {
             Job::Read { index, path } => {
                 let read = guarded(|| {
                     let data = (self.loader.read)(&path)?;
-                    let dimensions = (self.loader.dimensions)(&data);
-                    Ok((data, dimensions))
+                    let probe = (self.loader.probe)(&data);
+                    Ok((data, probe))
                 });
                 self.send(match read {
-                    Ok((data, dimensions)) => Done::Read(Loaded {
-                        index,
-                        data,
-                        dimensions,
-                    }),
+                    Ok((data, probe)) => Done::Read(Loaded { index, data, probe }),
                     Err(e) => Done::Decoded {
                         index,
                         result: Err(e),
@@ -323,7 +325,7 @@ impl Browser {
         let limit = (cores / 4).clamp(1, 4);
         let loader = Loader {
             read: Box::new(decode::read_file),
-            dimensions: Box::new(decode::dimensions),
+            probe: Box::new(decode::probe),
             decode: Box::new(decode::decode_bytes),
         };
         Self::build(opened, loader, memory_limit, limit)
@@ -643,15 +645,11 @@ impl Browser {
     /// still worth preloading and there is room. The one waited for is held
     /// back while it would go over the budget on top of other work.
     fn admit(&mut self, read: Loaded) {
-        let Loaded {
-            index,
-            data,
-            dimensions,
-        } = read;
+        let Loaded { index, data, probe } = read;
         // Without a size the decoder fails before allocating any pixels, or
         // the format is not probed and only the file counts until it has been
         // decoded. The file stays in memory until then.
-        let bytes = dimensions.map_or(0, needed).saturating_add(data.len());
+        let bytes = probe.map_or(0, reservation).saturating_add(data.len());
         self.sizes.insert(index, bytes);
         let waited = self.pending.is_some_and(|(target, _)| target == index);
         let wanted = waited || (self.pending.is_none() && self.plan.contains(&index));
@@ -662,11 +660,7 @@ impl Browser {
         };
         if !wanted || !self.cache.reserve(index, bytes, value) {
             if waited {
-                self.read.push(Loaded {
-                    index,
-                    data,
-                    dimensions,
-                });
+                self.read.push(Loaded { index, data, probe });
             } else {
                 self.decoding.remove(&index);
             }

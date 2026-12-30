@@ -8,11 +8,18 @@ use std::sync::OnceLock;
 
 use super::dl::{Library, functions};
 use super::{
-    DecodeError, Format, Image, MAX_PIXELS, clamp_to_alpha, exif, is_opaque, pixel_count, zeroed,
+    DecodeError, Format, Image, MAX_PIXELS, clamp_to_alpha, exif, is_opaque, pixel_count, threads,
+    zeroed,
 };
 
 pub(super) mod anim;
 
+/// Estimated peak bytes per pixel of a still decode, ours, libavif's and the
+/// codec's: up to 16 (8 bits) and 27 (10 and 12 bits) measured with libavif
+/// 1.4 and dav1d 1.6 on 2000x2000 files with 4:4:4, alpha and rotation, plus a
+/// margin.
+const STILL_BYTES_PER_PIXEL: u64 = 32;
+const STILL_BYTES_PER_DEEP_PIXEL: u64 = 48;
 const RGB_FORMAT_BGRA: c_int = 4;
 /// Of the strictness checks, only this one: files from older encoders lack the
 /// properties that the others demand.
@@ -184,16 +191,15 @@ impl Drop for Handle<'_> {
     }
 }
 
-/// A decoder that has parsed `data`, and its thread count. The decoder keeps
-/// pointers into `data`, which the caller must keep unchanged while it lives.
-fn create<'a>(api: &'a Avif, data: &[u8]) -> Result<(Handle<'a>, c_int), DecodeError> {
+/// A decoder that has parsed `data`. It keeps pointers into `data`, which the
+/// caller must keep unchanged while it lives.
+fn create<'a>(api: &'a Avif, data: &[u8], threads: c_int) -> Result<Handle<'a>, DecodeError> {
     // SAFETY: no arguments.
     let decoder = unsafe { (api.avifDecoderCreate)() };
     if decoder.is_null() {
         return Err(DecodeError::OutOfMemory);
     }
     let decoder = Handle(api, decoder);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()) as c_int;
     // SAFETY: a live decoder, whose settings may be changed before parsing.
     unsafe {
         let d = &mut *decoder.1;
@@ -211,13 +217,30 @@ fn create<'a>(api: &'a Avif, data: &[u8]) -> Result<(Handle<'a>, c_int), DecodeE
         )?;
         check(api, (api.avifDecoderParse)(decoder.1))?;
     }
-    Ok((decoder, threads))
+    Ok(decoder)
 }
 
-pub(super) fn decode(data: &[u8]) -> Result<Image, DecodeError> {
+/// The stored size and the peak bytes per pixel, from a parse alone.
+pub(super) fn probe(data: &[u8]) -> Result<(u32, u32, u64), DecodeError> {
     let api = api()?;
     // `data` outlives the decoder, which is dropped on return.
-    let (decoder, threads) = create(api, data)?;
+    let decoder = create(api, data, 1)?;
+    // SAFETY: after a successful parse the image exists.
+    let image = unsafe { &*(*decoder.1).image };
+    let decoding = if image.depth > 8 {
+        STILL_BYTES_PER_DEEP_PIXEL
+    } else {
+        STILL_BYTES_PER_PIXEL
+    };
+    Ok((image.width, image.height, decoding))
+}
+
+pub(super) fn decode(data: &[u8], parallel: bool) -> Result<Image, DecodeError> {
+    let api = api()?;
+    let share = parallel.then(threads::share);
+    let threads = share.as_ref().map_or(1, |s| s.threads) as c_int;
+    // `data` outlives the decoder, which is dropped on return.
+    let decoder = create(api, data, threads)?;
     // Refuse a large image before decoding it.
     // SAFETY: after a successful parse the image exists.
     let image = unsafe { &*(*decoder.1).image };
@@ -265,11 +288,15 @@ fn convert(api: &Avif, image: &AvifImage, threads: c_int) -> Result<Image, Decod
     }
     if image.transform_flags & TRANSFORM_IROT != 0 {
         // Quarter turns anticlockwise, as the EXIF orientation doing the same.
-        out = exif::orient(out, [1, 8, 3, 6][usize::from(image.irot_angle & 3)], true)?;
+        out = exif::orient(
+            out,
+            [1, 8, 3, 6][usize::from(image.irot_angle & 3)],
+            threads > 1,
+        )?;
     }
     if image.transform_flags & TRANSFORM_IMIR != 0 {
         // Axis 0 exchanges top and bottom, 1 left and right.
-        out = exif::orient(out, if image.imir_axis == 0 { 4 } else { 2 }, true)?;
+        out = exif::orient(out, if image.imir_axis == 0 { 4 } else { 2 }, threads > 1)?;
     }
     out.opaque = !has_alpha || is_opaque(&out.pixels);
     Ok(out)

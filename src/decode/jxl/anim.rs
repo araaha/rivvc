@@ -12,7 +12,7 @@ use super::{
 };
 use crate::decode::anim::{Parts, Source, check_limit};
 use crate::decode::dl::{Library, functions};
-use crate::decode::{DecodeError, Format, pixel_count, zeroed};
+use crate::decode::{DecodeError, Format, pixel_count, threads, zeroed};
 
 /// Estimated peak bytes per pixel while playing, ours and the library's: up to
 /// 65 measured with libjxl 0.13 on 2000x2000 files, lossless and lossy, 8 and
@@ -198,7 +198,7 @@ pub(in crate::decode) fn open(data: &[u8], limit: usize) -> Result<Option<Parts>
 
     // SAFETY: a live decoder.
     unsafe { (frames.JxlDecoderRewind)(dec) };
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = threads::cores();
     // SAFETY: the default memory manager.
     let runner = unsafe { (api.threads.JxlThreadParallelRunnerCreate)(ptr::null(), workers) };
     if runner.is_null() {
@@ -238,6 +238,7 @@ impl Source for Player {
             self.info.xsize as usize,
             has_alpha,
             straight,
+            true,
         );
         // A tick lasts denominator / numerator seconds.
         let [numerator, denominator, ..] = self.info.animation;
