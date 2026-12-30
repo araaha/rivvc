@@ -297,6 +297,7 @@ impl App {
             Action::FlipHorizontal => self.view.flip_horizontal(),
             Action::FlipVertical => self.view.flip_vertical(),
             Action::ToggleAntialiasing => self.view.toggle_antialias(),
+            Action::Exec(ref exec) => self.exec(exec),
             // Gallery, slideshow, marks and the rest do not exist yet.
             _ => {}
         }

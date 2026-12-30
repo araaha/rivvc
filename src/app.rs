@@ -1,10 +1,12 @@
 //! The window: protocol state, drawing and the event loop.
 
+mod exec;
 mod seat;
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -193,6 +195,25 @@ struct Buffer {
     busy: bool,
 }
 
+/// What another thread has finished.
+enum Async {
+    Ran(exec::Ran),
+}
+
+/// Hands results to the event loop and wakes it.
+struct Sender {
+    results: mpsc::Sender<Async>,
+    wake: UnixStream,
+}
+
+impl Sender {
+    fn send(mut self, result: Async) {
+        // Both fail only when we are exiting; a full socket is readable.
+        let _ = self.results.send(result);
+        let _ = self.wake.write(&[0]);
+    }
+}
+
 struct App {
     conn: Conn,
     objects: Objects,
@@ -247,6 +268,10 @@ struct App {
     image_serial: u64,
     renderer: CpuRenderer,
     quit: bool,
+
+    results: (mpsc::Sender<Async>, mpsc::Receiver<Async>),
+    /// Readable when there are results; the end written to.
+    wake: (UnixStream, UnixStream),
 }
 
 /// Opens the window and runs until it is closed. `decoded` reaches the end of
@@ -255,6 +280,13 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
     let mut objects = Objects::new();
     let registry = objects.create(Interface::Registry);
     let registry_done = objects.create(Interface::Callback);
+    let wake = UnixStream::pair()
+        .and_then(|(read, write)| {
+            read.set_nonblocking(true)?;
+            write.set_nonblocking(true)?;
+            Ok((read, write))
+        })
+        .map_err(|e| Error::Io("cannot create a socket pair", e))?;
     let mut app = App {
         conn,
         objects,
@@ -294,6 +326,8 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         image_serial: 0,
         renderer: CpuRenderer,
         quit: false,
+        results: mpsc::channel(),
+        wake,
     };
     let mode = seat::view_mode(app.config.scale);
     app.view.set_zoom_policy(mode, app.config.viewer.keep_zoom);
@@ -319,6 +353,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         if !open {
             return Err(Error::Disconnected);
         }
+        app.take_results();
         app.keys_tick();
         app.repeat_tick();
         let drew = app.draw()?;
@@ -348,7 +383,12 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         };
         let decode_fd = decoder.as_ref().map_or(-1, |(_, s)| s.as_raw_fd());
         let browser_fd = app.browser.as_ref().map_or(-1, Browser::fd);
-        let mut fds = [watch(app.conn.fd()), watch(decode_fd), watch(browser_fd)];
+        let mut fds = [
+            watch(app.conn.fd()),
+            watch(decode_fd),
+            watch(browser_fd),
+            watch(app.wake.0.as_raw_fd()),
+        ];
         let timeout = app.timeout(Instant::now());
         // SAFETY: a valid array of the given length; negative fds are ignored.
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
@@ -390,6 +430,34 @@ impl App {
                     .is_some_and(|o| o.interface == Interface::Keyboard)
         };
         Ok(self.conn.next_event(takes_fd)?)
+    }
+
+    /// Failures are told to the user.
+    fn notify(&mut self, message: String) {
+        eprintln!("rivvc: {message}");
+    }
+
+    fn sender(&mut self) -> Option<Sender> {
+        match self.wake.1.try_clone() {
+            Ok(wake) => Some(Sender {
+                results: self.results.0.clone(),
+                wake,
+            }),
+            Err(e) => {
+                self.notify(format!("cannot duplicate a socket: {e}"));
+                None
+            }
+        }
+    }
+
+    fn take_results(&mut self) {
+        let mut buf = [0; 64];
+        while matches!((&self.wake.0).read(&mut buf), Ok(n) if n > 0) {}
+        while let Ok(result) = self.results.1.try_recv() {
+            match result {
+                Async::Ran(ran) => self.ran(ran),
+            }
+        }
     }
 
     /// Timeout for `poll`: until something is due, or -1.

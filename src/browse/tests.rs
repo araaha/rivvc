@@ -457,3 +457,29 @@ fn levels_of_an_evicted_image_do_not_go_to_its_successor() {
     f.browser.shrunk(0, &current, Some(Vec::new()));
     assert!(f.browser.levels().is_some());
 }
+
+#[test]
+fn removed_files_leave_the_list() {
+    let mut f = fixture(6, &[], ROOMY, 1);
+    let shows = |f: &mut Fixture, nav: Option<Nav>| {
+        if let Some(nav) = nav {
+            f.browser.navigate(nav);
+        }
+        while f.browser.is_pending() {
+            f.wait();
+        }
+        let file = f.browser.image().pixels[0];
+        (file, f.browser.position(), f.browser.count())
+    };
+    f.browser.remove(&[2]);
+    f.browser.remove(&[0, 2]);
+    // The one shown went: on to the next.
+    assert_eq!(shows(&mut f, None), (1, 0, 4));
+    assert_eq!(shows(&mut f, Some(Nav::Skip(2))), (4, 2, 4));
+    assert_eq!(shows(&mut f, Some(Nav::At(1))), (3, 1, 4));
+    assert_eq!(shows(&mut f, Some(Nav::Last)), (5, 3, 4));
+    f.browser.remove(&[5]);
+    assert_eq!(shows(&mut f, None), (4, 2, 3));
+    f.browser.remove(&[1, 3, 4]);
+    assert_eq!(shows(&mut f, Some(Nav::Next)), (4, 0, 0));
+}

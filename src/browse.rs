@@ -287,6 +287,9 @@ impl Shared {
 pub struct Browser {
     paths: Vec<PathBuf>,
     bad: Vec<bool>,
+    /// Dropped from the list; these are `bad` too. Positions stay as they are
+    /// underneath.
+    removed: Vec<bool>,
     current: usize,
     /// The file being decoded for a navigation, and how it was chosen.
     pending: Option<(usize, Query)>,
@@ -345,6 +348,7 @@ impl Browser {
         };
         cache.insert(index, image, value);
         Ok(Self {
+            removed: vec![false; paths.len()],
             paths,
             bad,
             current: index,
@@ -398,12 +402,45 @@ impl Browser {
 
     /// Index of the image to show, from zero.
     pub fn position(&self) -> usize {
-        self.current
+        self.current - self.removed[..self.current].iter().filter(|&&r| r).count()
     }
 
     /// Number of files, including broken ones.
     pub fn count(&self) -> usize {
-        self.paths.len()
+        self.removed.iter().filter(|&&r| !r).count()
+    }
+
+    /// Every file there has been, for `remove`.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// Drops the files at these indices of `paths` from the list. If the one
+    /// shown is among them, moves to the next one, or else the previous one;
+    /// with none left it stays. Returns true if the image to show changed at
+    /// once.
+    pub fn remove(&mut self, gone: &[usize]) -> bool {
+        for &index in gone {
+            if let (Some(removed), Some(bad)) =
+                (self.removed.get_mut(index), self.bad.get_mut(index))
+            {
+                (*removed, *bad) = (true, true);
+            }
+        }
+        match self.pending {
+            Some((target, query)) if self.removed[target] => return self.request(query),
+            Some(_) => return false,
+            None => {}
+        }
+        if !self.removed[self.current] {
+            self.schedule();
+            return false;
+        }
+        let query = self.query(Nav::Next).or_else(|| self.query(Nav::Previous));
+        query.is_some_and(|query| {
+            self.forward = query.forward;
+            self.request(query)
+        })
     }
 
     /// A navigation is waiting for a decode.
@@ -430,8 +467,9 @@ impl Browser {
             Nav::Next => 1,
             Nav::Previous => -1,
             Nav::Skip(delta) => delta,
-            Nav::At(index) => {
-                let start = index.min(end);
+            Nav::At(position) => {
+                let mut kept = (0..=end).filter(|&i| !self.removed[i]);
+                let start = kept.nth(position).unwrap_or(end);
                 return Some(Query {
                     start,
                     forward: start >= base,
@@ -458,11 +496,24 @@ impl Browser {
         let near = |a: usize, b: usize| if forward { a.min(b) } else { a.max(b) };
         let limit = near(base, self.current);
         Some(Query {
-            start: base.saturating_add_signed(delta).min(end),
+            start: self.offset(base, delta),
             forward,
             lo: if forward { limit + 1 } else { 0 },
             hi: if forward { end } else { limit - 1 },
         })
+    }
+
+    /// `delta` listed files from `base`, or as far as there are any.
+    fn offset(&self, base: usize, delta: isize) -> usize {
+        let kept = |&i: &usize| !self.removed[i];
+        let count = delta.unsigned_abs();
+        let found = if delta > 0 {
+            let ahead = (base + 1..self.paths.len()).filter(kept);
+            ahead.take(count).last()
+        } else {
+            (0..base).rev().filter(kept).take(count).last()
+        };
+        found.unwrap_or(base)
     }
 
     fn request(&mut self, query: Query) -> bool {
