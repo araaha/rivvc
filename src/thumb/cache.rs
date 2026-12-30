@@ -247,7 +247,8 @@ pub struct DiskCache {
     lock: Option<File>,
     files: Mutex<Option<Files>>,
     /// `flock` only excludes other open file descriptions, not other threads.
-    writer: Mutex<()>,
+    /// Holds the mtime of `dir` when it was last swept.
+    writer: Mutex<Option<(i64, i64)>>,
 }
 
 /// Releases the `flock`.
@@ -296,7 +297,7 @@ impl DiskCache {
             limit,
             lock,
             files: Mutex::new(None),
-            writer: Mutex::new(()),
+            writer: Mutex::new(None),
         })
     }
 
@@ -386,7 +387,7 @@ impl DiskCache {
             return Ok(());
         }
 
-        let _writer = lock_mutex(&self.writer);
+        let mut swept = lock_mutex(&self.writer);
         let _flock = Flock::new(lock)?;
         let key = (stamp.dev, stamp.ino);
         {
@@ -400,6 +401,14 @@ impl DiskCache {
             let Some(f) = files.as_mut() else {
                 return Err(io::Error::other("cannot rebuild the thumbnail cache"));
             };
+            // Leftovers count against the limit. They can only have appeared if
+            // the directory changed, which spares reading it every time.
+            let meta = fs::metadata(&self.dir)?;
+            let changed = Some((meta.mtime(), meta.mtime_nsec()));
+            if *swept != changed {
+                self.sweep(f.generation)?;
+                *swept = changed;
+            }
             if f.map.get(&key).is_some_and(|e| e.matches(stamp)) {
                 return Ok(());
             }
@@ -432,11 +441,29 @@ impl DiskCache {
         self.rewrite()
     }
 
+    /// Removes other generations and temporary files, such as a killed
+    /// compaction leaves. The caller holds the flock, and `current` is what the
+    /// index names now. Readers of removed files keep them open.
+    fn sweep(&self, current: u64) -> io::Result<()> {
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if data_generation(name).is_some_and(|n| n != current) || name.ends_with(".tmp") {
+                remove(&self.dir.join(name));
+            }
+        }
+        Ok(())
+    }
+
     /// Writes a new generation holding the most recently used entries of the
     /// current one, or nothing if that is damaged. The caller holds the flock.
     fn rewrite(&self) -> io::Result<()> {
         // Read afresh for the current last-used stamps.
         let old = Files::open(&self.dir);
+        // Make room first. With no usable index, nothing is known to be stale.
+        if let Some(old) = &old {
+            self.sweep(old.generation)?;
+        }
         let mut generation = old.as_ref().map_or(0, |f| f.generation);
         for entry in fs::read_dir(&self.dir)? {
             if let Some(n) = entry?.file_name().to_str().and_then(data_generation) {
@@ -487,13 +514,7 @@ impl DiskCache {
         // The commit point.
         fs::rename(&tmp, &path)?;
 
-        for entry in fs::read_dir(&self.dir)? {
-            let name = entry?.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if data_generation(name).is_some_and(|n| n != generation) || name.ends_with(".tmp") {
-                remove(&self.dir.join(name));
-            }
-        }
+        self.sweep(generation)?;
         *lock_mutex(&self.files) = Files::open(&self.dir);
         Ok(())
     }

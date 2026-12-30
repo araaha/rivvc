@@ -1,7 +1,7 @@
 //! Decides what to thumbnail next, on its own threads, and keeps the results in
 //! a byte-budgeted memory cache.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -208,7 +208,8 @@ struct Slot {
     /// Bumped when the contents may have changed, to drop stale results.
     generation: u64,
     busy: bool,
-    failed: bool,
+    /// Set if it failed, holding the key of the contents if they are known.
+    failed: Option<Option<Stamp>>,
     /// Known to be in the disk cache.
     stored: bool,
 }
@@ -221,7 +222,8 @@ struct State {
     plan: Plan,
     /// Position in `plan`: everything before has been looked at.
     next: usize,
-    memory: HashMap<u64, Arc<Image>>,
+    /// Each with the key of what it was made from.
+    memory: HashMap<u64, (Arc<Image>, Stamp)>,
     used: usize,
     budget: usize,
     offers: VecDeque<(u64, Arc<Image>, Stamp)>,
@@ -261,11 +263,11 @@ struct Job {
 }
 
 enum Outcome {
-    /// A thumbnail, and the key to store it under if it is new.
-    Thumb(Arc<Image>, Option<Stamp>),
+    /// A thumbnail, the key of its contents, and whether it is new.
+    Thumb(Arc<Image>, Stamp, bool),
     /// The disk cache has it already.
     Stored,
-    Failed(String),
+    Failed(String, Option<Stamp>),
     /// The file changed under us.
     Stale,
 }
@@ -288,7 +290,7 @@ impl State {
     }
 
     fn forget(&mut self, id: u64) {
-        if let Some(img) = self.memory.remove(&id) {
+        if let Some((img, _)) = self.memory.remove(&id) {
             self.used -= cost(&img);
         }
     }
@@ -320,13 +322,13 @@ impl State {
     }
 
     /// Keeps `img` if its importance earns the room.
-    fn insert(&mut self, id: u64, img: Arc<Image>) -> bool {
+    fn insert(&mut self, id: u64, img: Arc<Image>, stamp: Stamp) -> bool {
         self.forget(id);
         let rank = self.rank(id);
         let size = cost(&img);
         if self.used + size > self.budget {
             let mut victims = self.victims(rank);
-            let freeable: usize = victims.iter().map(|v| cost(&self.memory[&v.1])).sum();
+            let freeable: usize = victims.iter().map(|v| cost(&self.memory[&v.1].0)).sum();
             // Visible thumbnails are kept even over budget.
             if rank.0 > 0 && self.used - freeable + size > self.budget {
                 return false;
@@ -339,7 +341,7 @@ impl State {
             }
         }
         self.used += size;
-        self.memory.insert(id, img);
+        self.memory.insert(id, (img, stamp));
         true
     }
 
@@ -375,7 +377,7 @@ impl State {
         }
         while let Some(i) = self.plan.at(self.next) {
             let slot = &self.items[i];
-            if slot.busy || slot.failed || self.memory.contains_key(&slot.id) {
+            if slot.busy || slot.failed.is_some() || self.memory.contains_key(&slot.id) {
                 self.next += 1;
                 continue;
             }
@@ -440,7 +442,7 @@ impl Shared {
             drop(state);
 
             let outcome = catch_unwind(AssertUnwindSafe(|| self.execute(&job)))
-                .unwrap_or_else(|_| Outcome::Failed("decoder panicked".into()));
+                .unwrap_or_else(|_| Outcome::Failed("decoder panicked".into(), None));
             state = self.lock();
             let store = self.deliver(&mut state, &job, outcome);
             if let Some((img, stamp)) = store {
@@ -477,16 +479,16 @@ impl Shared {
     ) -> Option<(Arc<Image>, Stamp)> {
         let current = state.slot_of(job).is_some();
         match outcome {
-            Outcome::Thumb(img, store) => {
-                if current && state.insert(job.id, img.clone()) {
+            Outcome::Thumb(img, stamp, new) => {
+                if current && state.insert(job.id, img.clone(), stamp) {
                     state.batch.ready.push((job.id, img.clone()));
                     self.signal();
                 }
                 if let Some(slot) = state.slot_of(job) {
-                    slot.stored = store.is_none();
+                    slot.stored = !new;
                 }
                 // The key matches the contents even if the result is stale.
-                return store.map(|stamp| (img, stamp));
+                return new.then_some((img, stamp));
             }
             Outcome::Stored if current => {
                 if let Some(slot) = state.slot_of(job) {
@@ -497,9 +499,9 @@ impl Shared {
                     state.next = 0;
                 }
             }
-            Outcome::Failed(why) if current => {
+            Outcome::Failed(why, stamp) if current => {
                 if let Some(slot) = state.slot_of(job) {
-                    slot.failed = true;
+                    slot.failed = Some(stamp);
                 }
                 state.batch.failed.push((job.id, why));
                 self.signal();
@@ -513,7 +515,7 @@ impl Shared {
         let pixels = match &job.work {
             Work::Offer(img, stamp) => {
                 return if Stamp::of(&job.path).is_ok_and(|s| s == *stamp) {
-                    Outcome::Thumb(Arc::new(thumbnail(img)), Some(*stamp))
+                    Outcome::Thumb(Arc::new(thumbnail(img)), *stamp, true)
                 } else {
                     Outcome::Stale
                 };
@@ -522,15 +524,15 @@ impl Shared {
         };
         let stamp = match Stamp::of(&job.path) {
             Ok(stamp) => stamp,
-            Err(e) => return Outcome::Failed(DecodeError::from(e).to_string()),
+            Err(e) => return Outcome::Failed(DecodeError::from(e).to_string(), None),
         };
         if let Some(why) = self.lock().broken.get(&stamp) {
-            return Outcome::Failed(why.clone());
+            return Outcome::Failed(why.clone(), Some(stamp));
         }
         if let Some(disk) = &self.disk {
             if pixels {
                 if let Some(img) = disk.get(&stamp) {
-                    return Outcome::Thumb(Arc::new(img), None);
+                    return Outcome::Thumb(Arc::new(img), stamp, false);
                 }
             } else if disk.contains(&stamp) {
                 return Outcome::Stored;
@@ -539,17 +541,18 @@ impl Shared {
         let (result, stamp) = match read(&job.path) {
             Ok(Some((data, stamp))) => (decode::decode_bytes_thumb(&data, THUMB_SIZE), stamp),
             Ok(None) => return Outcome::Stale,
-            Err(e) => (Err(e), stamp),
+            // Not remembered: the path may name another file by now.
+            Err(e) => return Outcome::Failed(e.to_string(), None),
         };
         match result {
-            Ok(img) => Outcome::Thumb(Arc::new(thumbnail(&img)), Some(stamp)),
+            Ok(img) => Outcome::Thumb(Arc::new(thumbnail(&img)), stamp, true),
             Err(e) => {
                 let why = e.to_string();
                 // Running out of memory says nothing about the file.
                 if !matches!(e, DecodeError::OutOfMemory) {
                     self.lock().broken.insert(stamp, why.clone());
                 }
-                Outcome::Failed(why)
+                Outcome::Failed(why, Some(stamp))
             }
         }
     }
@@ -650,11 +653,14 @@ impl Scheduler {
 
     /// Replaces the list. Items keeping their id keep their thumbnail, so this
     /// also serves reordering and renaming; report changed contents with
-    /// [`Scheduler::invalidate`].
+    /// [`Scheduler::invalidate`]. Where a path changed, what is kept is
+    /// checked against the file now there, as it may have been loaded from the
+    /// old path after another file took it.
     pub fn set_items(&self, items: Vec<Item>) {
         let mut state = self.shared.lock();
         let mut old = std::mem::take(&mut state.items);
         let old_index = std::mem::take(&mut state.index_of);
+        let mut moved = HashSet::new();
         for (i, item) in items.into_iter().enumerate() {
             let path: Arc<Path> = item.path.into();
             let kept = old_index.get(&item.id).map(|&j| &mut old[j]);
@@ -664,14 +670,31 @@ impl Scheduler {
                     path,
                     ..*kept
                 },
-                _ => {
+                kept => {
+                    let mut failed = None;
+                    if let Some(kept) = kept {
+                        moved.insert(item.id);
+                        let made = state.memory.get(&item.id).map(|m| m.1);
+                        let why = kept.failed.flatten();
+                        // Only stat what has something to lose.
+                        if made.or(why).is_some() {
+                            let now = Stamp::of(&path).ok();
+                            if made.is_some() && made != now {
+                                state.forget(item.id);
+                            }
+                            if why.is_some() && why == now {
+                                failed = kept.failed;
+                            }
+                        }
+                    }
+                    // A new generation drops what is in flight for the old path.
                     state.generation += 1;
                     Slot {
                         id: item.id,
                         path,
                         generation: state.generation,
                         busy: false,
-                        failed: false,
+                        failed,
                         stored: false,
                     }
                 }
@@ -680,17 +703,28 @@ impl Scheduler {
             state.items.push(slot);
         }
         let State {
+            items,
             memory,
             index_of,
             used,
+            batch,
             ..
         } = &mut *state;
-        memory.retain(|id, img| {
+        memory.retain(|id, (img, _)| {
             let keep = index_of.contains_key(id);
             if !keep {
                 *used -= cost(img);
             }
             keep
+        });
+        batch
+            .ready
+            .retain(|r| !moved.contains(&r.0) || memory.contains_key(&r.0));
+        batch.failed.retain(|f| {
+            !moved.contains(&f.0)
+                || index_of
+                    .get(&f.0)
+                    .is_some_and(|&i| items[i].failed.is_some())
         });
         state.replan();
         drop(state);
@@ -750,7 +784,7 @@ impl Scheduler {
         let generation = state.generation;
         let slot = &mut state.items[i];
         slot.generation = generation;
-        (slot.busy, slot.failed, slot.stored) = (false, false, false);
+        (slot.busy, slot.failed, slot.stored) = (false, None, false);
         state.forget(id);
         state.offers.retain(|o| o.0 != id);
         state.batch.ready.retain(|r| r.0 != id);
@@ -763,7 +797,7 @@ impl Scheduler {
     /// The thumbnail, if it is in memory. Ask again when drawing: holding on to
     /// the `Arc` keeps evicted thumbnails alive.
     pub fn get(&self, id: u64) -> Option<Arc<Image>> {
-        self.shared.lock().memory.get(&id).cloned()
+        self.shared.lock().memory.get(&id).map(|m| m.0.clone())
     }
 
     /// Whether to draw a placeholder instead of waiting.
@@ -772,7 +806,7 @@ impl Scheduler {
         state
             .index_of
             .get(&id)
-            .is_some_and(|&i| state.items[i].failed)
+            .is_some_and(|&i| state.items[i].failed.is_some())
     }
 
     /// Nothing is running or left to do.
