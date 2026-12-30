@@ -191,6 +191,8 @@ struct Picture {
     /// Height of the bar, and where the image area starts, in buffer pixels.
     bar: u32,
     top: u32,
+    /// Sampled without filtering until the levels are there.
+    rough: bool,
 }
 
 /// What the latest committed frame shows.
@@ -893,16 +895,27 @@ impl App {
         };
         let area = h - bar;
         self.view.set_window(w, area);
+        let placement = self.view.placement();
+        // Filtering a large image down without its levels takes many frames'
+        // time. Once it has been seen, changes to the view do without the
+        // filter until they arrive.
+        let rough = self.view.zoom() < 0.5
+            && self.browser.as_ref().is_some_and(Browser::levels_coming)
+            && self.shown.as_ref().is_some_and(|s| {
+                let s = s.picture;
+                s.image == self.image_serial && (s.rough || s.placement != placement)
+            });
         let next = Shown {
             picture: Picture {
                 size,
                 image: self.image_serial,
-                placement: self.view.placement(),
+                placement,
                 bar,
                 top: match self.config.bar.position {
                     Position::Top => bar,
                     Position::Bottom => 0,
                 },
+                rough,
             },
             bar: if bar > 0 { self.bar_state() } else { None },
         };
@@ -932,7 +945,10 @@ impl App {
             self.renderer.render(
                 browser.image(),
                 levels,
-                &picture.placement,
+                &Placement {
+                    antialias: picture.placement.antialias && !picture.rough,
+                    ..picture.placement
+                },
                 &mut buffer.map.pixels_mut()[from..],
                 w,
                 area,

@@ -389,6 +389,12 @@ impl Browser {
         self.cache.get(self.current)?.levels.as_ref()
     }
 
+    /// The levels of the image to show are being made.
+    pub fn levels_coming(&self) -> bool {
+        let large = levels_bytes(self.image().pixels.len()) > 0;
+        large && self.shrinking.contains(&self.current) && self.levels().is_none()
+    }
+
     /// Path of the image to show.
     pub fn path(&self) -> &Path {
         &self.paths[self.current]
