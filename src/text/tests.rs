@@ -367,3 +367,82 @@ fn many_distinct_characters_stay_bounded() {
     r.measure("\u{ac00}", px);
     drop(r);
 }
+
+/// Astral and other planes, round after round past the limit of what is
+/// remembered: nothing grows without bound, and lookups still work after.
+#[test]
+fn rounds_of_distinct_characters_from_many_planes() {
+    let Some(mut r) = renderer() else { return };
+    let px = r.px(1.0);
+    for first in [
+        '\u{0900}',
+        '\u{3400}',
+        '\u{ac00}',
+        '\u{e000}',
+        '\u{1f300}',
+        '\u{20000}',
+        '\u{100000}',
+    ] {
+        let text: String = (first..).take(MAX_CHARS / 2 + 100).collect();
+        r.measure(&text, px);
+        settle(&mut r);
+        assert!(r.others.chars.len() <= MAX_CHARS);
+        assert!(r.glyphs.len() <= MAX_GLYPHS);
+        assert!(r.glyphs.values().all(|g| g.face <= 16));
+    }
+    // Forgotten at this redraw, then asked for afresh.
+    r.process();
+    r.measure("\u{10fffd}\u{10fffe}", px);
+    settle(&mut r);
+    assert!(r.others.chars.contains_key(&'\u{10fffe}'));
+}
+
+/// Runs in a process of its own, to see its threads and descriptors.
+#[test]
+fn dropping_during_a_lookup_leaves_nothing_behind() {
+    const CHILD: &str = "RIVVC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let test = "text::tests::dropping_during_a_lookup_leaves_nothing_behind";
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--test-threads=1", "--quiet"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let lookups = || {
+        fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter(|task| {
+                let comm = task.as_ref().unwrap().path().join("comm");
+                fs::read_to_string(comm).is_ok_and(|c| c.starts_with("rivvc-fallback"))
+            })
+            .count()
+    };
+    let eventfds = || {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter(|fd| {
+                fs::read_link(fd.as_ref().unwrap().path())
+                    .is_ok_and(|to| to.to_string_lossy().contains("eventfd"))
+            })
+            .count()
+    };
+    let before = eventfds();
+    for _ in 0..3 {
+        let Some(mut r) = renderer() else { return };
+        let px = r.px(1.0);
+        r.measure("\u{ac00}\u{4e2d}\u{10ffff}", px);
+        // Not yet taken in, so still pending whatever the thread has done.
+        if !r.others.chars.values().any(|&s| s == State::Pending) {
+            return;
+        }
+        drop(r);
+    }
+    let start = std::time::Instant::now();
+    while lookups() > 0 || eventfds() > before {
+        assert!(start.elapsed().as_secs() < 60, "a lookup thread is left");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}

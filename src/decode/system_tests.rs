@@ -731,3 +731,63 @@ fn svg_is_rendered_only_when_asked_for() {
     ));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Memory is set aside going by the probe, so whatever decodes must have been
+/// probed, at no less than the size it comes out at.
+#[test]
+fn probing_damaged_avif_and_jxl_never_understates() {
+    let fixtures = [
+        AVIF_QUAD, AVIF_IROT, AVIF_CLAP, AVIF_ALPHA, AVIF_D10, AVIF_ANIM, JXL_QUAD, JXL_BOX,
+        JXL_ALPHA, JXL_DEEP, JXL_O6, JXL_ANIM,
+    ];
+    let mut seed = 0x1234_5678_u32;
+    let mut random = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize % n
+    };
+    let check = |data: &[u8], what: &str| {
+        let probed = probe(data);
+        if let Some(p) = probed {
+            let pixels = u64::from(p.width) * u64::from(p.height);
+            assert!(pixels > 0 && pixels <= MAX_PIXELS as u64, "{what}: {p:?}");
+            assert!(p.peak_bytes >= pixels * 4, "{what}: {p:?}");
+        }
+        // Damaged sizes may be large; those are not worth decoding here.
+        let large = probed.is_some_and(|p| u64::from(p.width) * u64::from(p.height) > 1 << 22);
+        if !large && let Ok(img) = decode_bytes(data) {
+            let p = probed.unwrap_or_else(|| panic!("{what}: decodes unprobed"));
+            assert!(
+                img.pixels.len() as u64 <= u64::from(p.width) * u64::from(p.height),
+                "{what}: {}x{} from {p:?}",
+                img.width,
+                img.height
+            );
+        }
+    };
+    for (n, data) in fixtures.into_iter().enumerate() {
+        if !installed(data) {
+            continue;
+        }
+        for len in 0..=data.len() {
+            check(&data[..len], &format!("fixture {n} cut to {len}"));
+        }
+        for round in 0..1500 {
+            let mut bad = data.to_vec();
+            for _ in 0..1 + random(4) {
+                let at = random(bad.len());
+                bad[at] = random(256) as u8;
+            }
+            check(&bad, &format!("fixture {n} damaged, round {round}"));
+        }
+    }
+    // Nothing but a signature, then noise.
+    for head in [&AVIF_QUAD[..32], b"\xff\x0a", &JXL_BOX[..12]] {
+        for _ in 0..500 {
+            let mut data = head.to_vec();
+            data.extend((0..random(300)).map(|_| random(256) as u8));
+            check(&data, "noise");
+        }
+    }
+}

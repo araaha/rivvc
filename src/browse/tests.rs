@@ -685,3 +685,192 @@ fn opened_and_navigated_svg_files_are_rendered() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[allow(dead_code, clippy::duplicate_mod)]
+#[path = "../decode/tests/system_fixtures.rs"]
+mod fixtures;
+
+/// A grey 3x1 PNG.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x03\0\0\0\x01\x08\x02\0\0\0\x94\x82\x83\xe3\0\0\0\x0dIDAT\x78\x9c\x63\x50\x70\x68\x80\x20\0\x0c\x0a\x02\xa1\x13\x46\x04\x72\0\0\0\0IEND\xae\x42\x60\x82";
+
+/// Rushes about two folders of mixed, partly broken files with the real
+/// decoders: it always settles, reads a bounded number of times, and renders no
+/// SVG that was not gone to.
+#[test]
+fn rushing_through_mixed_folders_renders_only_what_is_gone_to() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if [fixtures::AVIF_QUAD, fixtures::JXL_QUAD, fixtures::SVG_QUAD]
+        .iter()
+        .any(|d| {
+            matches!(
+                decode::decode_opened_bytes(d),
+                Err(DecodeError::Unavailable(..))
+            )
+        })
+    {
+        eprintln!("skipped: a decoder library is missing");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("rivvc-browse-mixed-{}", std::process::id()));
+    let folders = [dir.join("a"), dir.join("b")];
+    let mut paths = Vec::new();
+    // The width of the SVG at each position that holds one.
+    let mut svgs = HashMap::new();
+    for folder in &folders {
+        std::fs::create_dir_all(folder).unwrap();
+        for i in 0..24 {
+            let at = paths.len();
+            let (ext, data) = match i % 8 {
+                0 => ("png", PNG.to_vec()),
+                1 => {
+                    let width = 100 + at;
+                    svgs.insert(width.to_string(), at);
+                    let svg = format!(
+                        "<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='2'/>"
+                    );
+                    ("svg", svg.into_bytes())
+                }
+                2 => ("avif", fixtures::AVIF_QUAD.to_vec()),
+                3 => ("jxl", fixtures::JXL_QUAD.to_vec()),
+                4 => (
+                    "avif",
+                    fixtures::AVIF_QUAD[..fixtures::AVIF_QUAD.len() / 2].to_vec(),
+                ),
+                5 => ("jxl", b"\xff\x0a garbage".to_vec()),
+                6 => ("png", PNG[..20].to_vec()),
+                _ => ("svg", {
+                    let width = 100 + at;
+                    svgs.insert(width.to_string(), at);
+                    format!("<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='3'/>")
+                        .into_bytes()
+                }),
+            };
+            let path = folder.join(format!("{i:02}.{ext}"));
+            std::fs::write(&path, data).unwrap();
+            paths.push(path);
+        }
+    }
+    let count = paths.len();
+
+    for (budget, limit) in [(1, 1), (600, 2), (4 << 10, 4), (64 << 20, 4)] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let rendered = Arc::new(Mutex::new(Vec::new()));
+        let loader = Loader {
+            read: {
+                let reads = reads.clone();
+                Box::new(move |path| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    decode::read_file(path)
+                })
+            },
+            probe: Box::new(decode::probe),
+            on_demand: Box::new(decode::is_svg),
+            decode: {
+                let rendered = rendered.clone();
+                Box::new(move |data| {
+                    if decode::is_svg(data) {
+                        let text = std::str::from_utf8(data).unwrap();
+                        let width = text.split("width='").nth(1).unwrap();
+                        let width = width.split('\'').next().unwrap();
+                        rendered.lock().unwrap().push(width.to_owned());
+                    }
+                    decode::decode_opened_bytes(data)
+                })
+            },
+        };
+        let opened = open_paths(paths.clone(), 0, decode::decode_opened_file).unwrap();
+        let mut browser = Browser::build(opened, loader, budget, limit).unwrap();
+        let mut gone_to = HashSet::new();
+        let note = |b: &Browser, gone_to: &mut HashSet<usize>| {
+            gone_to.insert(b.current);
+            gone_to.extend(b.pending.map(|(target, _)| target));
+        };
+        let settle = |b: &mut Browser, gone_to: &mut HashSet<usize>| {
+            let start = Instant::now();
+            while b.is_pending() || !b.decoding.is_empty() || !b.shrinking.is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(10), "stuck");
+                std::thread::sleep(Duration::from_micros(200));
+                b.process();
+                note(b, gone_to);
+            }
+        };
+
+        let mut x = 0x9e37_79b9_u32;
+        let mut random = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x % n
+        };
+        const MOVES: usize = 600;
+        for step in 0..MOVES {
+            let nav = match random(10) {
+                0..4 => Nav::Next,
+                4..6 => Nav::Previous,
+                6 => Nav::Skip(random(17) as isize - 8),
+                7 => Nav::At(random(count as u32) as usize),
+                8 => Nav::First,
+                _ => Nav::Last,
+            };
+            browser.navigate(nav);
+            note(&browser, &mut gone_to);
+            if random(3) == 0 {
+                browser.drawn();
+            }
+            if random(4) == 0 {
+                std::thread::sleep(Duration::from_micros(u64::from(random(500))));
+                browser.process();
+                note(&browser, &mut gone_to);
+            }
+            if step % 100 == 99 {
+                settle(&mut browser, &mut gone_to);
+            }
+        }
+        browser.drawn();
+        settle(&mut browser, &mut gone_to);
+
+        // With nothing to do, further frames neither go on reading nor grow.
+        let quiet = reads.load(Ordering::Relaxed);
+        for _ in 0..50 {
+            browser.drawn();
+            settle(&mut browser, &mut gone_to);
+        }
+        let more = reads.load(Ordering::Relaxed) - quiet;
+        assert_eq!(more, 0, "{budget}");
+        assert!(quiet <= MOVES * (AHEAD + BEHIND + 1), "{budget}: {quiet}");
+
+        for width in rendered.lock().unwrap().iter() {
+            let at = svgs[width];
+            assert!(gone_to.contains(&at), "{budget}: SVG {at} rendered unasked");
+        }
+        // One step at a time with all the preloading each step allows: an SVG
+        // is rendered only on arriving at it, never ahead or behind.
+        for nav in [Nav::First, Nav::Last].into_iter().flat_map(|end| {
+            let step = if end == Nav::First {
+                Nav::Next
+            } else {
+                Nav::Previous
+            };
+            std::iter::once(end).chain(std::iter::repeat_n(step, count))
+        }) {
+            let before = rendered.lock().unwrap().len();
+            browser.navigate(nav);
+            settle(&mut browser, &mut gone_to);
+            browser.drawn();
+            settle(&mut browser, &mut gone_to);
+            for width in &rendered.lock().unwrap()[before..] {
+                assert_eq!(svgs[width], browser.current, "{budget}: rendered ahead");
+            }
+        }
+        // And one that is gone to is rendered.
+        browser.navigate(Nav::At(1));
+        settle(&mut browser, &mut gone_to);
+        assert_eq!(browser.image().width, 101);
+        println!(
+            "budget {budget}: {quiet} reads, {more} when idle, {} renders",
+            rendered.lock().unwrap().len()
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
