@@ -999,7 +999,8 @@ impl App {
         // Filtering a large image down without its levels takes many frames'
         // time. Once it has been seen, changes to the view do without the
         // filter until they arrive.
-        let rough = self.view.zoom() < 0.5
+        let rough = !empty
+            && self.view.zoom() < 0.5
             && self.browser.as_ref().is_some_and(Browser::levels_coming)
             && self.shown.as_ref().is_some_and(|s| {
                 let s = s.picture;

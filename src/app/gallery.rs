@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::os::fd::RawFd;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rivvc::action::{Action, Direction, Mode};
 use rivvc::bar::Position;
@@ -66,8 +66,9 @@ pub(super) struct Gallery {
     /// `Browser::revision` of the list the scheduler has.
     listed: Option<u64>,
     background: Background,
-    /// The thumbnails at the size shown: source and result, by id.
-    scaled: HashMap<u64, (Arc<Image>, Arc<Image>)>,
+    /// The thumbnails at the size shown: source and result, by id. The source
+    /// is only told apart, so that it can be evicted.
+    scaled: HashMap<u64, (Weak<Image>, Arc<Image>)>,
     /// The side they were scaled to fit.
     side: u32,
     cursor: usize,
@@ -150,9 +151,17 @@ impl Gallery {
         }
     }
 
+    /// Bytes of the scaled thumbnails.
+    fn scaled_bytes(&self) -> usize {
+        self.scaled
+            .values()
+            .map(|(_, to)| bytes(to.width, to.height))
+            .sum()
+    }
+
     /// Scales what is in memory of the next page, so that scrolling there only
     /// has to draw.
-    fn prepare(&mut self, browser: &Browser) {
+    fn prepare(&mut self, browser: &Browser, budget: usize) {
         let Some(scheduler) = &self.scheduler else {
             return;
         };
@@ -160,18 +169,23 @@ impl Gallery {
         let end = self.ahead.end.min(ids.len());
         let mut wanted = Vec::new();
         let mut jobs = Vec::new();
+        let mut used = self.scaled_bytes();
         for &id in ids.get(self.ahead.start.min(end)..end).unwrap_or_default() {
             if let Some(source) = scheduler.get(id)
-                && !(self.scaled.get(&id)).is_some_and(|(from, _)| Arc::ptr_eq(from, &source))
+                && !(self.scaled.get(&id)).is_some_and(|(from, _)| is_of(from, &source))
             {
                 let size = paint::shown_size((source.width, source.height), self.side);
+                used = used.saturating_add(bytes(size.0, size.1));
+                if used > budget {
+                    break;
+                }
                 wanted.push(id);
                 jobs.push((source, size));
             }
         }
         let shrunk = paint::shrink_all(&jobs);
         for ((id, (source, _)), image) in wanted.into_iter().zip(jobs).zip(shrunk) {
-            self.scaled.insert(id, (source, image));
+            self.scaled.insert(id, (Arc::downgrade(&source), image));
         }
     }
 
@@ -182,6 +196,7 @@ impl Gallery {
         layout: &Layout,
         visible: std::ops::Range<usize>,
         side: u32,
+        budget: usize,
     ) -> Vec<Tile> {
         if self.side != side {
             self.side = side;
@@ -196,7 +211,7 @@ impl Gallery {
         for (position, &id) in visible.zip(ids) {
             let thumb = match scheduler.and_then(|s| s.get(id)) {
                 Some(source) => match self.scaled.get(&id) {
-                    Some((from, to)) if Arc::ptr_eq(from, &source) => Thumb::Image(to.clone()),
+                    Some((from, to)) if is_of(from, &source) => Thumb::Image(to.clone()),
                     _ => {
                         let size = paint::shown_size((source.width, source.height), side);
                         wanted.push((tiles.len(), id));
@@ -219,10 +234,10 @@ impl Gallery {
         let shrunk = paint::shrink_all(&jobs);
         for (((tile, id), (source, _)), image) in wanted.into_iter().zip(jobs).zip(shrunk) {
             tiles[tile].thumb = Thumb::Image(image.clone());
-            self.scaled.insert(id, (source, image));
+            self.scaled.insert(id, (Arc::downgrade(&source), image));
         }
-        // A few pages are kept for going back and forth.
-        if self.scaled.len() > 4 * ids.len() {
+        // Other pages are kept for going back and forth, while there is room.
+        if self.scaled_bytes() > budget {
             let ids: HashSet<u64> = ids.iter().copied().collect();
             self.scaled.retain(|id, _| ids.contains(id));
         }
@@ -230,7 +245,29 @@ impl Gallery {
     }
 }
 
+fn is_of(from: &Weak<Image>, source: &Arc<Image>) -> bool {
+    std::ptr::eq(from.as_ptr(), Arc::as_ptr(source))
+}
+
+fn bytes(width: u32, height: u32) -> usize {
+    (width as usize * height as usize).saturating_mul(size_of::<u32>())
+}
+
+/// The whole of a cell is in the grid area.
+fn in_sight(rect: &Rect, width: u32, height: u32) -> bool {
+    rect.x >= 0
+        && rect.y >= 0
+        && rect.x + i64::from(rect.w) <= i64::from(width)
+        && rect.y + i64::from(rect.h) <= i64::from(height)
+}
+
 impl App {
+    /// Bytes of scaled thumbnails to keep beyond the visible ones.
+    fn scaled_budget(&self) -> usize {
+        let mb = self.config.thumbnails.memory_limit;
+        usize::try_from(mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX)
+    }
+
     pub(super) fn mode(&self) -> Mode {
         if self.gallery.active {
             Mode::Gallery
@@ -290,6 +327,7 @@ impl App {
             let changed = browser.leave_gallery();
             self.gallery.active = false;
             self.gallery.leaving = true;
+            self.gallery.scaled.clear();
             if changed {
                 self.image_changed();
             } else {
@@ -403,6 +441,7 @@ impl App {
     /// while it has nothing else to do, so that no image waits for them. To be
     /// called after `draw`, never before the first frame.
     pub(super) fn thumbnails_tick(&mut self) {
+        let budget = self.scaled_budget();
         let Some(browser) = &mut self.browser else {
             return;
         };
@@ -423,16 +462,18 @@ impl App {
                 for (id, image, stamp) in fresh {
                     scheduler.offer(id, image, stamp);
                 }
-                if quiet {
-                    // Nothing is visible, so all of it is background work.
-                    let at = browser.position();
-                    scheduler.set_view(thumb::View {
-                        visible: at..at,
-                        cursor: at,
-                        direction: thumb::Direction::Forward,
-                    });
-                }
             }
+        }
+        if !gallery.active
+            && let Some(scheduler) = &gallery.scheduler
+        {
+            // Nothing is visible, so all of it is background work.
+            let at = browser.position();
+            scheduler.set_view(thumb::View {
+                visible: at..at,
+                cursor: at,
+                direction: thumb::Direction::Forward,
+            });
         }
         let background = match self.config.thumbnails.background {
             _ if !gallery.active && !quiet => Background::Off,
@@ -442,7 +483,7 @@ impl App {
         };
         gallery.set_background(background);
         if gallery.active && gallery.complete {
-            gallery.prepare(browser);
+            gallery.prepare(browser, budget);
         }
     }
 
@@ -496,7 +537,8 @@ impl App {
         }
         // A cell's side, less its border.
         let side = paint::image_side(layout.cell_rect(0).w, ratio);
-        let tiles = self.gallery.tiles(browser, &layout, visible, side);
+        let budget = self.scaled_budget();
+        let tiles = self.gallery.tiles(browser, &layout, visible, side, budget);
         let complete = tiles.iter().all(|t| t.thumb != Thumb::Loading);
         let frame = Rc::new(Frame {
             key: Key {
@@ -572,11 +614,9 @@ impl App {
             told = self.draw_bar(index, state, bar, ratio);
         }
         // Without the count, every marked cell has to be in sight.
-        let in_sight = |t: &&Tile| {
-            t.marked && t.rect.y >= 0 && t.rect.y + i64::from(t.rect.h) <= i64::from(area)
-        };
+        let seen = |t: &&Tile| t.marked && in_sight(&t.rect, w, area);
         let marks = self.browser.as_ref().map_or(0, |b| b.order().mark_count());
-        told |= frame.tiles.iter().filter(in_sight).count() == marks;
+        told |= frame.tiles.iter().filter(seen).count() == marks;
         trace!(
             "gallery render {painted} cells, {:.3} ms",
             (trace::now().saturating_sub(start)) as f64 / 1e6
@@ -630,6 +670,20 @@ impl App {
             mark: g.mark,
             placeholder: g.placeholder,
             failed: g.failed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clipped_cell_is_not_in_sight() {
+        let cell = |x, y| Rect { x, y, w: 10, h: 10 };
+        assert!(in_sight(&cell(0, 0), 10, 10));
+        for (x, y) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            assert!(!in_sight(&cell(x, y), 10, 10), "{x} {y}");
         }
     }
 }

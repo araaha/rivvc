@@ -462,7 +462,10 @@ impl Browser {
     /// The levels of the image to show are being made, or may be once the
     /// navigation that put them off is over.
     pub fn levels_coming(&self) -> bool {
-        let large = levels_bytes(self.image().pixels.len()) > 0;
+        let Some(entry) = self.cache.get(self.current) else {
+            return false;
+        };
+        let large = levels_bytes(entry.image.pixels.len()) > 0;
         let coming = self.pending.is_some() || self.shrinking.contains(&self.current);
         large && coming && self.levels().is_none()
     }

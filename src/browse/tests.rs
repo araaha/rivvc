@@ -523,3 +523,11 @@ fn a_removed_file_followed_by_broken_ones_gives_way_to_an_earlier_one() {
         assert_eq!(f.browser.image().pixels[0], 0, "pending: {pending}");
     }
 }
+
+#[test]
+fn no_levels_are_coming_without_an_image() {
+    let mut f = fixture(1, &[], 1000, 1000);
+    f.browser.remove(&[0]);
+    f.browser.cache = Cache::new(1000);
+    assert!(!f.browser.levels_coming());
+}

@@ -40,7 +40,29 @@ impl App {
         self.told = (shown || none).then_some(listing);
     }
 
+    /// Gone back to the viewer, but the gallery is still on screen while the
+    /// image under its cursor loads: the current one is not what is seen.
+    /// Says so if it is, for what would act on that one to leave off.
+    fn behind_gallery(&mut self) -> bool {
+        let behind = self.gallery.leaving && self.browser.as_ref().is_some_and(Browser::is_pending);
+        if behind {
+            self.show_message("not done: another image is loading".into());
+        }
+        behind
+    }
+
     pub(super) fn mark_act(&mut self, action: &Action, count: Option<u32>) {
+        let on_current = matches!(
+            action,
+            Action::ToggleMark
+                | Action::MarkRange
+                | Action::MarkNext
+                | Action::UnmarkPrevious
+                | Action::VisualSelect
+        );
+        if on_current && self.behind_gallery() {
+            return;
+        }
         let gallery = self.gallery.active;
         let Some(browser) = &mut self.browser else {
             return;
@@ -119,6 +141,9 @@ impl App {
     /// Drops the marked files, or the current one, from the list. Nothing is
     /// done to them on disk.
     pub(super) fn remove_from_list(&mut self) {
+        if self.behind_gallery() {
+            return;
+        }
         let current = self.selected();
         let Some(browser) = &mut self.browser else {
             return;
@@ -133,6 +158,9 @@ impl App {
     /// Writes the paths of the marked files, or of the current one, as they are
     /// to stdout, one per line, and quits.
     pub(super) fn print_quit(&mut self) {
+        if self.behind_gallery() {
+            return;
+        }
         let current = self.selected();
         self.quit = true;
         let Some(browser) = &self.browser else {
