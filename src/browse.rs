@@ -437,6 +437,9 @@ pub struct Browser {
     /// Keys of the files read, and the ids decoded since `take_fresh`.
     stamps: HashMap<usize, Stamp>,
     fresh: Vec<usize>,
+    /// The keys the files had when they were last shown, which says what the
+    /// user takes them for.
+    shown: HashMap<usize, Stamp>,
     current: usize,
     /// The image shown before the current one.
     previous: Option<usize>,
@@ -530,6 +533,7 @@ impl Browser {
             revision: 0,
             gap: 0,
             paused: false,
+            shown: stamps.clone(),
             stamps,
             fresh,
             paths,
@@ -929,6 +933,7 @@ impl Browser {
             }
         }
         self.current = index;
+        self.note_shown();
         if let Some(position) = self.order.position_of(index as u64) {
             self.order.set_cursor(position);
         }
@@ -942,6 +947,23 @@ impl Browser {
             wanted: None,
             plan: &self.plan,
         });
+    }
+
+    fn note_shown(&mut self) {
+        match self.stamps.get(&self.current) {
+            Some(&stamp) => self.shown.insert(self.current, stamp),
+            None => self.shown.remove(&self.current),
+        };
+    }
+
+    /// The key of the file's contents when it was last shown, if known.
+    pub fn shown_stamp(&self, id: u64) -> Option<Stamp> {
+        self.shown.get(&(id as usize)).copied()
+    }
+
+    /// The user has been told that the file has changed to this.
+    pub fn acknowledge(&mut self, id: u64, stamp: Stamp) {
+        self.shown.insert(id as usize, stamp);
     }
 
     /// Takes finished work. Returns true if the image to show changed. Never
@@ -1146,6 +1168,8 @@ impl Browser {
                 self.fresh.push(index);
                 if waited.is_some() {
                     self.show(index);
+                } else if reloaded {
+                    self.note_shown();
                 }
                 waited.is_some() || reloaded
             }

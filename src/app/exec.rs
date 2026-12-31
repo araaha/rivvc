@@ -3,10 +3,12 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 
 use rivvc::action::Exec;
+use rivvc::thumb::Stamp;
 
 use super::{App, Async};
 
@@ -81,8 +83,8 @@ fn refusal(
 
 /// What became of a command.
 pub(super) struct Ran {
-    /// The files it ran on.
-    pub files: Vec<PathBuf>,
+    /// Ids of the files it ran on.
+    pub files: Vec<u64>,
     pub error: Option<String>,
     /// Positions of the files that are no longer there.
     pub gone: Vec<usize>,
@@ -92,7 +94,7 @@ pub(super) struct Ran {
 /// disappeared. Returns false if `report` will never be called.
 fn run(
     argv: Vec<OsString>,
-    files: Vec<PathBuf>,
+    files: Vec<u64>,
     paths: Vec<PathBuf>,
     report: impl FnOnce(Ran) + Send + 'static,
 ) -> bool {
@@ -100,25 +102,21 @@ fn run(
         return false;
     };
     let name = program.to_string_lossy().into_owned();
-    // No shell: the words are the arguments.
-    let child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(e) => {
-            report(Ran {
-                files,
-                error: Some(format!("cannot run {name}: {e}")),
-                gone: Vec::new(),
-            });
-            return true;
-        }
-    };
+    // The thread comes first, as a command must not run unwatched. It is given
+    // the child: started here, that runs even if rivvc quits right away.
+    let (give, take) = mpsc::sync_channel::<io::Result<Child>>(1);
     let waiter = thread::Builder::new()
         .name("rivvc-exec".into())
         .spawn(move || {
+            let mut child = match take.recv() {
+                Ok(Ok(child)) => child,
+                Ok(Err(e)) => {
+                    let error = Some(format!("cannot run {name}: {e}"));
+                    let gone = Vec::new();
+                    return report(Ran { files, error, gone });
+                }
+                Err(_) => return,
+            };
             let error = match child.wait() {
                 Ok(status) if status.success() => None,
                 Ok(status) => Some(format!("{name}: {status}")),
@@ -135,7 +133,22 @@ fn run(
         rivvc::errln!("rivvc: cannot start a thread: {e}");
         return false;
     }
+    // No shell: the words are the arguments.
+    let child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .spawn();
+    let _ = give.send(child);
     true
+}
+
+/// Whether the file at `path` is not what it was `known` as any more. One that
+/// is missing, or was never seen, is not told to be another.
+fn is_another(path: &Path, known: &[Option<Stamp>]) -> Option<Stamp> {
+    let now = Stamp::of(path).ok()?;
+    let mut known = known.iter().flatten().peekable();
+    known.peek()?;
+    known.all(|&k| k != now).then_some(now)
 }
 
 impl App {
@@ -158,39 +171,86 @@ impl App {
         if let Some(why) = refusal(&self.sight, self.sight_id(), marks, pending, gone) {
             return self.notify(why.into());
         }
-        let file = self.selected().and_then(|id| browser.path_of(id));
-        let Some(file) = file.map(Path::to_path_buf) else {
+        let Some(selected) = self.selected() else {
+            return;
+        };
+        let path = |id: u64| browser.path_of(id).map(Path::to_path_buf);
+        let Some(file) = path(selected) else {
             return;
         };
         let order = browser.order();
-        let mut files: Vec<PathBuf> = Vec::new();
+        let mut ids: Vec<u64> = Vec::new();
         if exec.takes_files() {
-            let marked = order.ids().iter().filter(|&&id| order.is_marked(id));
-            files.extend(marked.filter_map(|&id| browser.path_of(id).map(Path::to_path_buf)));
+            ids.extend(order.ids().iter().filter(|&&id| order.is_marked(id)));
         }
-        if files.is_empty() {
-            files.push(file.clone());
+        if ids.is_empty() {
+            ids.push(selected);
         }
+        let files: Vec<PathBuf> = ids.iter().filter_map(|&id| path(id)).collect();
         let argv = exec.argv(&file, &files);
-        if exec.takes_file() && !files.contains(&file) {
-            files.push(file);
+        if exec.takes_file() && !ids.contains(&selected) {
+            ids.push(selected);
         }
-        if files.iter().any(|f| self.running.contains(f)) {
+        if ids.iter().any(|id| self.running.contains(id)) {
             return;
+        }
+        // Other programs may have put something else there, and the folder may
+        // not be watched, or not have told yet.
+        let another = |&id: &u64| {
+            let shown = browser.shown_stamp(id);
+            let scheduler = self.gallery.scheduler();
+            let thumb = scheduler.and_then(|s| s.seen_stamp(id));
+            let known = match id == selected {
+                true if !self.gallery.active => [shown, None],
+                // What the cell shows.
+                true if thumb.is_some() => [thumb, None],
+                _ => [shown, thumb],
+            };
+            Some((id, is_another(browser.path_of(id)?, &known)?))
+        };
+        let changed: Vec<(u64, Stamp)> = ids.iter().filter_map(another).collect();
+        if !changed.is_empty() {
+            return self.changed_unseen(&changed);
         }
         let paths = browser.paths().to_vec();
         let Some(sender) = self.sender() else {
             return;
         };
-        if run(argv, files.clone(), paths, move |ran| {
+        if run(argv, ids.clone(), paths, move |ran| {
             sender.send(Async::Ran(ran));
         }) {
-            self.running.extend(files);
+            self.running.extend(ids);
             // The selection has been acted on.
             if let Some(browser) = &mut self.browser {
                 browser.order_mut().end_visual(true);
             }
         }
+    }
+
+    /// Shows the files as they are now, instead of running a command on them.
+    fn changed_unseen(&mut self, files: &[(u64, Stamp)]) {
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        let mut image = false;
+        for &(id, stamp) in files {
+            if let Some(scheduler) = self.gallery.scheduler() {
+                scheduler.invalidate(id);
+                scheduler.acknowledge(id, stamp);
+            }
+            image |= browser.reload(id);
+            browser.acknowledge(id, stamp);
+        }
+        let name = browser.path_of(files[0].0).and_then(Path::file_name);
+        let name = name.unwrap_or_default().to_string_lossy().into_owned();
+        let what = match files.len() {
+            1 => format!("{name} has changed"),
+            n => format!("{n} files have changed"),
+        };
+        if image {
+            self.image_changed();
+        }
+        self.notify(format!("not run: {what} since shown"));
     }
 
     pub(super) fn ran(&mut self, ran: Ran) {
@@ -214,8 +274,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
-
     use super::*;
 
     #[test]
@@ -298,6 +356,23 @@ mod tests {
         let failed = ran(&[&"rm".into(), &"--".into(), &kept, &file]);
         assert!(failed.error.is_some());
         assert_eq!(failed.gone, [0, 1]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn notices_that_another_file_took_the_name() {
+        let dir = std::env::temp_dir().join(format!("rivvc-another-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "bb").unwrap();
+        let [was_a, was_b] = [&a, &b].map(|p| Stamp::of(p).ok());
+        assert_eq!(is_another(&a, &[was_a, None]), None);
+        assert_eq!(is_another(&a, &[None, None]), None, "never seen");
+        std::fs::rename(&b, &a).unwrap();
+        assert_eq!(is_another(&a, &[was_a, None]), was_b);
+        assert_eq!(is_another(&a, &[was_a, was_b]), None, "seen since");
+        assert_eq!(is_another(&b, &[was_b, None]), None, "missing");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

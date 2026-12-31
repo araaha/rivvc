@@ -330,10 +330,11 @@ impl App {
             }
             Err(e) => {
                 let (moved, gone) = whereabouts(&e);
-                browser.renamed(&moved);
+                // By their old names, which others may have been given.
                 let gone = |p: &PathBuf| p.file_name().is_some_and(|n| gone.iter().any(|g| g == n));
                 let paths = browser.paths();
                 let gone: Vec<usize> = (0..paths.len()).filter(|&i| gone(&paths[i])).collect();
+                browser.renamed(&moved);
                 browser.remove(&gone);
                 self.notify(e.to_string());
             }

@@ -13,7 +13,6 @@ use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -332,7 +331,7 @@ struct App {
     /// The marks the latest committed frame tells all of.
     told: Option<exec::Listing>,
     /// Files a command is running on.
-    running: HashSet<PathBuf>,
+    running: HashSet<u64>,
 
     keymap: Option<(OwnedFd, u32)>,
     xkb: Option<xkb::Keyboard>,

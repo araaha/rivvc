@@ -34,8 +34,8 @@ struct Region {
 
 enum Command {
     /// Goes on from this frame, or the last one. What is sent from then on has
-    /// the number.
-    Seek(u64, Option<usize>),
+    /// the number, and counts as this play.
+    Seek(u64, Option<usize>, u32),
     Render(Region),
 }
 
@@ -131,7 +131,7 @@ impl Worker {
         let mut count = None;
         loop {
             while let Ok(command) = self.commands.try_recv() {
-                let Command::Seek(number, to) = command else {
+                let Command::Seek(number, to, of) = command else {
                     continue;
                 };
                 let to = match to.or(count.map(|n: usize| n - 1)) {
@@ -148,7 +148,7 @@ impl Worker {
                 for _ in 0..to {
                     animation.next_frame()?;
                 }
-                (index, seek) = (to, number);
+                (index, seek, play) = (to, number, of);
             }
             let Some(frame) = animation.next_frame()? else {
                 count = Some(index);
@@ -270,6 +270,7 @@ enum Kind {
 }
 
 pub(super) struct Live {
+    path: PathBuf,
     kind: Kind,
     messages: Receiver<Message>,
     commands: mpsc::Sender<Command>,
@@ -288,10 +289,12 @@ impl Live {
             wake,
         };
         // Whatever fails, the still image is there.
-        let run = move || drop(worker.run(&path, size, limit));
+        let opened = path.clone();
+        let run = move || drop(worker.run(&opened, size, limit));
         let thread = thread::Builder::new().name("rivvc-live".into());
         thread.spawn(run).ok()?;
         Some(Self {
+            path,
             kind: Kind::Unknown,
             messages,
             commands,
@@ -332,6 +335,8 @@ impl Live {
                 }
                 (Message::Rendered(region, image), Kind::Document(document)) => {
                     document.sharp = Some((region, image));
+                    // It may be for a view that has been left since.
+                    document.view = None;
                     changed = true;
                 }
                 (Message::Rendered(..), _) => {}
@@ -509,6 +514,12 @@ impl App {
             return;
         };
         let mut changed = live.take(now);
+        if matches!(live.kind, Kind::Unknown) && live.path != browser.path() {
+            // Renamed, maybe before it was opened.
+            self.live = None;
+            self.live_for = 0;
+            return;
+        }
         match &mut live.kind {
             // No faster than the compositor shows them.
             Kind::Animation(player) if self.frame.is_none() => {
@@ -570,7 +581,10 @@ impl App {
             return;
         }
         player.seek += 1;
-        let command = Command::Seek(player.seek, player.shown.index.checked_sub(1));
+        let to = player.shown.index.checked_sub(1);
+        // Before the first frame comes the last one of the play before.
+        let play = player.shown.play.saturating_sub(u32::from(to.is_none()));
+        let command = Command::Seek(player.seek, to, play);
         let stale = player.next.take();
         if let Some(live) = &mut self.live {
             // Before making room for the thread to go on.

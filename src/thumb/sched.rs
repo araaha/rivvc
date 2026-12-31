@@ -238,6 +238,8 @@ struct State {
     next: usize,
     /// Each with the key of what it was made from.
     memory: HashMap<u64, (Arc<Image>, Stamp)>,
+    /// The keys of the latest thumbnails, kept when those are dropped.
+    seen: HashMap<u64, Stamp>,
     used: usize,
     budget: usize,
     offers: VecDeque<(u64, Arc<Image>, Stamp)>,
@@ -664,6 +666,9 @@ impl Shared {
         let current = state.slot_of(job).is_some();
         match outcome {
             Outcome::Thumb(img, stamp, new) => {
+                if current {
+                    state.seen.insert(job.id, stamp);
+                }
                 if current && state.insert(job.id, img.clone(), stamp) {
                     state.batch.ready.push((job.id, img.clone()));
                     self.signal();
@@ -823,6 +828,7 @@ impl Scheduler {
                 plan: Plan::default(),
                 next: 0,
                 memory: HashMap::new(),
+                seen: HashMap::new(),
                 used: 0,
                 budget: budget.unwrap_or(usize::MAX),
                 offers: VecDeque::new(),
@@ -1025,6 +1031,17 @@ impl Scheduler {
         self.shared.lock().memory.get(&id).map(|m| m.0.clone())
     }
 
+    /// The key of what the latest thumbnail was made from, even if the file has
+    /// changed since.
+    pub fn seen_stamp(&self, id: u64) -> Option<Stamp> {
+        self.shared.lock().seen.get(&id).copied()
+    }
+
+    /// The user has been told that the file has changed to this.
+    pub fn acknowledge(&self, id: u64, stamp: Stamp) {
+        self.shared.lock().seen.insert(id, stamp);
+    }
+
     /// Whether to draw a placeholder instead of waiting.
     pub fn is_failed(&self, id: u64) -> bool {
         let state = self.shared.lock();
@@ -1102,6 +1119,7 @@ mod tests {
             plan: Plan::default(),
             next: 0,
             memory: HashMap::new(),
+            seen: HashMap::new(),
             used: 0,
             budget: usize::MAX,
             offers: VecDeque::new(),
