@@ -96,3 +96,7 @@ marks in the viewer. A command whose files another one is still working on is
 ignored. When no file is left, the window says that.
 
 A count before a key repeats it: `5n`, `10l`, `3=`; `5G` goes to the fifth file.
+
+## License
+
+[MIT](LICENSE)
