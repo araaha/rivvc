@@ -270,7 +270,27 @@ fn assert_no_exec(config: &Config) {
 }
 
 #[test]
-fn only_a_discarded_file_loses_exec() {
+fn unreadable_bindings_lose_exec() {
+    for text in [
+        "[keys.viewer]\nX = \"nonsense\"",
+        "[keys.viewer]\n\"<Foo>\" = \"none\"",
+        "[keys.gallery]\nX = 3",
+        "[keys.viewr]\nX = \"none\"",
+        "[key.viewer]\nX = \"none\"",
+        "[keys]\ntimeout = \"x\"",
+        "keys = 1",
+    ] {
+        let (config, warnings) = Config::parse(text);
+        assert!(!warnings.is_empty(), "{text}");
+        assert_no_exec(&config);
+    }
+    // Not even one from the file itself, wherever the fault is.
+    let (config, _) = Config::parse("[keys.viewer]\nX = \"exec true {file}\"\nY = \"x\"");
+    assert_no_exec(&config);
+}
+
+#[test]
+fn only_faulty_bindings_lose_exec() {
     let default = Config::default();
     assert!(bound(&default, Mode::Viewer, "X").is_some());
     let (config, warnings) = Config::parse("nonsense = 1");

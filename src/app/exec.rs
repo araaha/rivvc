@@ -88,8 +88,8 @@ pub(super) struct Ran {
     pub gone: Vec<usize>,
 }
 
-/// Runs `argv` to its end, reaping it. After success, looks for the files that
-/// have disappeared. Returns false if `report` will never be called.
+/// Runs `argv` to its end, reaping it, then looks for the files that have
+/// disappeared. Returns false if `report` will never be called.
 fn run(
     argv: Vec<OsString>,
     files: Vec<PathBuf>,
@@ -127,10 +127,8 @@ fn run(
             let missing = |path: &PathBuf| {
                 matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
             };
-            let gone = match error {
-                Some(_) => Vec::new(),
-                None => (0..paths.len()).filter(|&i| missing(&paths[i])).collect(),
-            };
+            // A command may fail with some of its work done.
+            let gone = (0..paths.len()).filter(|&i| missing(&paths[i])).collect();
             report(Ran { files, error, gone });
         });
     if let Err(e) = waiter {
@@ -292,6 +290,11 @@ mod tests {
         assert!(ran(&[&"/nonexistent".into()]).error.is_some());
         let removed = ran(&[&"rm".into(), &"--".into(), &file]);
         assert_eq!((removed.error, removed.gone), (None, vec![1]));
+        // Failing after part of the work.
+        let kept = paths[0].clone().into_os_string();
+        let failed = ran(&[&"rm".into(), &"--".into(), &kept, &file]);
+        assert!(failed.error.is_some());
+        assert_eq!(failed.gone, [0, 1]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

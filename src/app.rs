@@ -210,6 +210,8 @@ struct Shown {
     bar: Option<status::BarState>,
     /// What a command would act on; see `App::sight_id`.
     sight: u64,
+    /// That can be seen: its thumbnail has been drawn, or never will be.
+    seen: bool,
     /// The cells, if it is the gallery.
     grid: Option<Rc<gallery::Frame>>,
     /// Makes a change to the marks a new frame, even one that looks the same.
@@ -411,7 +413,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         gallery,
     };
     if app.config.exec_disabled {
-        app.notify("config file ignored: exec bindings are off".into());
+        app.notify("key bindings could not all be read: exec is off".into());
     }
     let mode = seat::view_mode(app.config.scale);
     app.view.set_zoom_policy(mode, app.config.viewer.keep_zoom);
@@ -637,7 +639,8 @@ impl App {
                 } else if self.frame == Some(object) {
                     self.frame = None;
                     if let Some(shown) = &self.shown {
-                        self.sight.presented(shown.sight, self.told);
+                        let sight = if shown.seen { shown.sight } else { 0 };
+                        self.sight.presented(sight, self.told);
                     }
                 }
                 // The server destroys callbacks; delete_id follows.
@@ -1026,6 +1029,7 @@ impl App {
                 None
             },
             sight: self.image_serial,
+            seen: true,
             grid: None,
             listing: self.listing(),
         };

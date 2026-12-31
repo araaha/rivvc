@@ -94,8 +94,8 @@ pub struct Config {
     pub background: Color,
     pub scale: ScaleMode,
     pub viewer: Viewer,
-    /// The file was discarded as a whole, so nothing is bound to `exec`: the
-    /// user may have rebound or unbound the defaults.
+    /// The key bindings could not all be read, so nothing is bound to `exec`:
+    /// what could not may have been meant to rebind or unbind one.
     pub exec_disabled: bool,
 }
 
@@ -289,6 +289,7 @@ impl Config {
     fn read(&mut self, root: &Table, w: &mut Warnings) {
         for entry in root.iter() {
             let value = &entry.value;
+            let before = w.0.len();
             match entry.key.as_str() {
                 "background" => set(&mut self.background, w.color(entry)),
                 "scale" => set(&mut self.scale, w.scale(entry)),
@@ -300,6 +301,14 @@ impl Config {
                 "keys" => w.table(entry, |w, e| read_keys(&mut self.keys, e, w)),
                 _ => w.unknown(entry.pos, value, &entry.key),
             }
+            // An unknown table may be a misspelt `keys`.
+            let other = ["viewer", "font", "bar", "thumbnails", "gallery"];
+            let table = matches!(value.data, Data::Table(_));
+            let keys = entry.key == "keys" || table && !other.contains(&entry.key.as_str());
+            self.exec_disabled |= keys && w.0.len() > before;
+        }
+        if self.exec_disabled {
+            self.keys.unbind_exec();
         }
     }
 }

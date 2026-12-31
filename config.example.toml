@@ -88,8 +88,9 @@ background = "folder"
 # refused while another image is loading, if the current one was not on screen
 # when the keys were typed, and, with {files}, if the marks on screen then (the
 # count in the bar, or without it every marked cell of the gallery) were not the
-# present ones. If this file has a syntax error or cannot be read, it is ignored
-# and nothing is bound to exec, "X" included.
+# present ones. If this file has a syntax error or cannot be read, it is ignored.
+# Then, or if any binding here cannot be used, nothing is bound to exec, "X"
+# included.
 #
 # Marks: toggle-mark, mark-next (mark and go on), unmark-previous (go back and
 # unmark; both take a count), mark-range (from the last file so marked to here),

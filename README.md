@@ -61,8 +61,9 @@ on them ends a visual selection and keeps it. Nothing wraps around.
 `$XDG_CONFIG_HOME/rivvc/config.toml`, or `~/.config/rivvc/config.toml`.
 [config.example.toml](config.example.toml) lists every option, key and action
 with the defaults.
-A file with a syntax error, or one that cannot be read, is ignored as a whole,
-and then nothing is bound to `exec`, `X` included.
+A file with a syntax error, or one that cannot be read, is ignored as a whole.
+Then, or if any key binding in it cannot be used, nothing is bound to `exec`,
+`X` included.
 
 `RIVVC_TRACE=1` prints timings to stderr.
 

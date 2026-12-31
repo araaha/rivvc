@@ -540,6 +540,7 @@ impl App {
         let budget = self.scaled_budget();
         let tiles = self.gallery.tiles(browser, &layout, visible, side, budget);
         let complete = tiles.iter().all(|t| t.thumb != Thumb::Loading);
+        let seen = (tiles.iter()).any(|t| t.selected && t.thumb != Thumb::Loading);
         let frame = Rc::new(Frame {
             key: Key {
                 size,
@@ -566,6 +567,7 @@ impl App {
                 None
             },
             sight: self.sight_id(),
+            seen,
             grid: Some(frame.clone()),
             listing: self.listing(),
         };
