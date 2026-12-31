@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, DirEntryExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -113,37 +113,46 @@ pub fn save(state_dir: &Path, folder: &Path, order: &[Entry]) -> io::Result<()> 
 ///
 /// Recover an interrupted rename before listing the folder.
 pub fn load(state_dir: &Path, folder: &Path, current: &[Entry]) -> Option<Vec<usize>> {
-    let (folder, file) = locate(state_dir, folder).ok()?;
-    let (path, saved) = read(&file).ok()??;
-    if path != folder {
-        return None;
-    }
-    let order = reconcile(&saved, current);
+    let order = reconcile(&saved_entries(state_dir, folder)?, current);
     (!order.iter().copied().eq(0..current.len())).then_some(order)
 }
 
+fn saved_entries(state_dir: &Path, folder: &Path) -> Option<Vec<Entry>> {
+    let (folder, file) = locate(state_dir, folder).ok()?;
+    let (path, saved) = read(&file).ok()??;
+    (path == folder).then_some(saved)
+}
+
 /// Puts `paths`, the files of `folder` in natural order, in the saved order, if
-/// there is one. Only then are the files looked at.
+/// there is one.
 pub fn arrange(state_dir: &Path, folder: &Path, paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let Ok((_, file)) = locate(state_dir, folder) else {
+    let Some(saved) = saved_entries(state_dir, folder) else {
         return paths;
     };
-    if !file.exists() {
-        return paths;
-    }
-    let entry = |path: &PathBuf| {
+    // Listing the folder gives the inodes at once. Only files that are not the
+    // ones saved under their names have to be looked at one by one.
+    let listed: HashMap<OsString, u64> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| (e.file_name(), e.ino()))
+        .collect();
+    let known: HashMap<&OsStr, u64> = saved.iter().map(|e| (&*e.name, e.ino)).collect();
+    let current = |path: &PathBuf| {
+        let name = path.file_name().unwrap_or_default();
+        let ino = listed.get(name).copied();
+        let same = ino.is_some() && ino == known.get(name).copied();
+        let looked = if same { None } else { entry(path).ok() };
         // A file that has just gone still has its place.
-        entry(path).unwrap_or_else(|_| Entry {
-            ino: 0,
+        looked.unwrap_or_else(|| Entry {
+            ino: ino.unwrap_or(0),
             size: 0,
             mtime_ns: 0,
-            name: path.file_name().unwrap_or_default().to_owned(),
+            name: name.to_owned(),
         })
     };
-    let entries: Vec<Entry> = paths.iter().map(entry).collect();
-    let Some(order) = load(state_dir, folder, &entries) else {
-        return paths;
-    };
+    let entries: Vec<Entry> = paths.iter().map(current).collect();
+    let order = reconcile(&saved, &entries);
     let mut paths: Vec<Option<PathBuf>> = paths.into_iter().map(Some).collect();
     let taken = order.into_iter().filter_map(|i| paths[i].take());
     taken.collect()
@@ -367,6 +376,16 @@ mod tests {
         }
         drop(saver);
         assert_eq!(arrange(&state, &folder, paths("abcd")), paths("dcab"));
+        // Names swapped behind our back: the order is that of the files.
+        let swap = |a: &str, b: &str| fs::rename(folder.join(a), folder.join(b)).unwrap();
+        let swap_ab = || {
+            swap("a", "x");
+            swap("b", "a");
+            swap("x", "b");
+        };
+        swap_ab();
+        assert_eq!(arrange(&state, &folder, paths("abcd")), paths("dcba"));
+        swap_ab();
         // Renamed, gone and new files.
         fs::rename(folder.join("c"), folder.join("x")).unwrap();
         fs::remove_file(folder.join("a")).unwrap();
