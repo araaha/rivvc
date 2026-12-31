@@ -23,6 +23,9 @@ const BEHIND: usize = 1;
 /// Threads that are kept free of background work, so that the image being
 /// waited for does not queue even while a decode nobody wants any more runs.
 const URGENT_THREADS: usize = 2;
+/// Memory that decodes running at once may take while they run, apart from the
+/// cache budget, unless one alone needs more or the cache budget is larger.
+const DECODE_BUDGET: usize = 1 << 30;
 
 type ReadFn = dyn Fn(&Path) -> Result<Vec<u8>, DecodeError> + Send + Sync;
 type ProbeFn = dyn Fn(&[u8]) -> Option<Probe> + Send + Sync;
@@ -161,8 +164,8 @@ impl Job {
     }
 }
 
-/// Bytes to set aside to decode a file and keep the image.
-fn reservation(probe: Probe) -> usize {
+/// The most memory that decoding takes, the image kept included.
+fn peak(probe: Probe) -> usize {
     let peak = usize::try_from(probe.peak_bytes).unwrap_or(usize::MAX);
     needed((probe.width, probe.height)).max(peak)
 }
@@ -313,6 +316,10 @@ pub struct Browser {
     /// The current image and those worth preloading, most valuable first.
     plan: Vec<usize>,
     cache: Cache,
+    /// The peak of each admitted decode, which together stay within
+    /// `decode_budget`.
+    in_flight: HashMap<usize, usize>,
+    decode_budget: usize,
     /// Bytes each image needs, as far as its size has been seen, with those of
     /// the file if that has been read.
     sizes: HashMap<usize, usize>,
@@ -374,6 +381,8 @@ impl Browser {
             drawn: false,
             plan: Vec::new(),
             cache,
+            in_flight: HashMap::new(),
+            decode_budget: budget.max(DECODE_BUDGET),
             sizes,
             decoding: HashSet::new(),
             shrinking: HashSet::new(),
@@ -652,15 +661,22 @@ impl Browser {
             .partition(|r| pending || rank(r.index).is_none_or(|at| at < unread));
         now.sort_by_key(|r| rank(r.index));
         self.read = later;
-        for read in now {
-            self.admit(read);
+        let mut now = now.into_iter();
+        for read in now.by_ref() {
+            // Less valuable preloads may not take the room of one held back.
+            if !self.admit(read) && !pending {
+                break;
+            }
         }
+        self.read.extend(now);
     }
 
     /// Lets a file that has been read be decoded, if it is waited for, or is
     /// still worth preloading and there is room. The one waited for is held
-    /// back while it would go over the budget on top of other work.
-    fn admit(&mut self, read: Loaded) {
+    /// back while it would go over the budget on top of other work, and any
+    /// while other decodes leave it too little working memory, in which case
+    /// this returns false.
+    fn admit(&mut self, read: Loaded) -> bool {
         let Loaded {
             index,
             data,
@@ -672,20 +688,34 @@ impl Browser {
             self.on_demand.insert(index);
             if !waited {
                 self.decoding.remove(&index);
-                return;
+                return true;
             }
         }
         // Without a size the decoder fails before allocating any pixels, or
         // the format is not probed and only the file counts until it has been
         // decoded. The file stays in memory until then.
-        let bytes = probe.map_or(0, reservation).saturating_add(data.len());
+        let size = probe.map_or(0, |p| needed((p.width, p.height)));
+        let bytes = size.saturating_add(data.len());
+        let peak = probe.map_or(0, peak).max(size).saturating_add(data.len());
         self.sizes.insert(index, bytes);
         let wanted = waited || (self.pending.is_none() && self.plan.contains(&index));
+        // One decode may always run, however large.
+        let taken: usize = self.in_flight.values().sum();
+        let held = !self.in_flight.is_empty() && taken.saturating_add(peak) > self.decode_budget;
         let value = Value {
             pinned: self.current,
             wanted: self.pending.map(|(target, _)| target),
             plan: &self.plan,
         };
+        if wanted && held {
+            self.read.push(Loaded {
+                index,
+                data,
+                probe,
+                on_demand,
+            });
+            return false;
+        }
         if !wanted || !self.cache.reserve(index, bytes, value) {
             if waited {
                 self.read.push(Loaded {
@@ -697,8 +727,9 @@ impl Browser {
             } else {
                 self.decoding.remove(&index);
             }
-            return;
+            return true;
         }
+        self.in_flight.insert(index, peak);
         let job = Job::Decode { index, data };
         let mut state = self.shared.lock();
         if waited {
@@ -708,6 +739,7 @@ impl Browser {
         }
         drop(state);
         self.start_threads();
+        true
     }
 
     /// Whether a decode of `index` has room set aside.
@@ -742,6 +774,7 @@ impl Browser {
     fn decoded(&mut self, index: usize, result: Result<Arc<Image>, DecodeError>) -> bool {
         self.decoding.remove(&index);
         self.reading.remove(&index);
+        self.in_flight.remove(&index);
         self.cache.release(index);
         let waited = self.pending.filter(|&(target, _)| target == index);
         match result {
@@ -808,6 +841,7 @@ impl Browser {
                 }
                 Job::Decode { .. } => {
                     self.decoding.remove(&index);
+                    self.in_flight.remove(&index);
                     self.cache.release(index);
                 }
                 Job::Shrink { .. } => {

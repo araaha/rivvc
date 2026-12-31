@@ -527,20 +527,75 @@ fn a_removed_file_followed_by_broken_ones_gives_way_to_an_earlier_one() {
 }
 
 #[test]
-fn a_decode_needing_much_working_memory_is_preloaded_only_with_room_for_it() {
+fn working_memory_does_not_count_against_the_cache() {
     // 1 takes five images' worth of memory to decode, though one to keep.
     let paths = named(&["0", "1-p200", "2"]);
-    let mut f = fixture_of(paths.clone(), 4 * SIZE, 2);
-    f.browser.drawn();
-    f.settle();
-    assert_eq!(f.cached(), [0, 2]);
-    assert_eq!(f.started(), [2]);
-    // Asked for, it is decoded all the same.
-    assert_eq!(f.go(Nav::Next), 1);
-    let mut f = fixture_of(paths, 7 * SIZE, 2);
+    let mut f = fixture_of(paths, 4 * SIZE, 2);
     f.browser.drawn();
     f.settle();
     assert_eq!(f.cached(), [0, 1, 2]);
+    assert_eq!(f.browser.sizes[&1], SIZE + "1-p200".len());
+}
+
+#[test]
+fn preloads_wait_for_working_memory() {
+    let paths = named(&["0", "1-p100", "2-p100", "3-p100"]);
+    let mut f = fixture_of(paths, ROOMY, 4);
+    f.browser.decode_budget = 250;
+    f.close(&[1, 2]);
+    f.browser.drawn();
+    let mut first = [f.next_started(), f.next_started()];
+    first.sort_unstable();
+    assert_eq!(first, [1, 2]);
+    while !f.browser.reading.is_empty() {
+        f.wait();
+    }
+    assert_eq!(f.browser.read.len(), 1, "3 is held back");
+    assert!(f.started().is_empty());
+    f.gate.open(1);
+    f.gate.open(2);
+    f.settle();
+    assert_eq!(f.cached(), [0, 1, 2, 3]);
+}
+
+#[test]
+fn a_decode_over_the_working_memory_runs_alone() {
+    let paths = named(&["0", "1-p1000", "2", "3"]);
+    let mut f = fixture_of(paths, ROOMY, 4);
+    f.browser.decode_budget = 250;
+    f.close(&[1]);
+    f.browser.drawn();
+    assert_eq!(f.next_started(), 1);
+    while !f.browser.reading.is_empty() {
+        f.wait();
+    }
+    assert_eq!(f.browser.read.len(), 2);
+    assert!(f.started().is_empty());
+    f.gate.open(1);
+    f.settle();
+    assert_eq!(f.cached(), [0, 1, 2, 3]);
+}
+
+#[test]
+fn the_awaited_image_gets_working_memory_when_the_running_decode_ends() {
+    let paths = named(&["0", "1-p200", "2", "3", "4", "5", "6-p200"]);
+    let mut f = fixture_of(paths, ROOMY, 1);
+    f.browser.decode_budget = 250;
+    f.close(&[1]);
+    f.browser.drawn();
+    assert_eq!(f.next_started(), 1);
+    f.browser.navigate(Nav::Last);
+    while !f.browser.reading.is_empty() {
+        f.wait();
+    }
+    assert!(f.started().is_empty());
+    f.gate.open(1);
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert_eq!(f.browser.position(), 6);
+    f.settle();
+    assert!(f.browser.in_flight.is_empty());
 }
 
 #[test]
