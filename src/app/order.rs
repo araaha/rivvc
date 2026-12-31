@@ -336,6 +336,7 @@ impl App {
                 self.notify(e.to_string());
             }
         }
+        self.set_title();
         self.save_order();
     }
 
