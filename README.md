@@ -3,6 +3,25 @@
 A fast image viewer for Wayland: PNG, JPEG, GIF, WebP, AVIF, JPEG XL and SVG,
 animations included.
 
+![The gallery, with two images marked](docs/gallery.png)
+![The viewer](docs/viewer.png)
+
+## Speed
+
+Medians on a Ryzen 7 8845HS at 2880x1800, against swayimg 5.7 with its default
+settings, up to the first picture handed to the compositor:
+
+| | rivvc | swayimg |
+|---|---|---|
+| one JPEG | 24 ms | 147 ms |
+| a folder of 1,600 JPEGs of 3000x2000 | 30 ms | 237 ms |
+| the same, program and libraries dropped from the disk cache where possible | 39 ms | 314 ms |
+| next image, from the key press | 11 ms | 42 ms |
+| memory, browsing that folder | 794 MB | 429 MB |
+
+rivvc keeps decoded images and thumbnails around, up to `memory_limit` in
+`[viewer]` (512 MB) and in `[thumbnails]` (256 MB); lower them to use less.
+
 ## Build
 
 Needs a Rust toolchain and libxkbcommon, FreeType, fontconfig, libpng,
