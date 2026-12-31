@@ -111,7 +111,7 @@ fn views(width: u32, height: u32) {
                             black_box(&mut dst),
                             DST.0,
                             DST.1,
-                            0xff24_2424,
+                            0xff24_2424.into(),
                         )
                     }));
                     std::thread::sleep(Duration::from_millis(1));
@@ -168,7 +168,7 @@ fn frames(
                 black_box(&mut dst),
                 DST.0,
                 DST.1,
-                0xff24_2424,
+                0xff24_2424.into(),
             )
         }));
         std::thread::sleep(Duration::from_millis(8));

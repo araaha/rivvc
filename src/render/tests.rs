@@ -214,7 +214,7 @@ const BG: u32 = 0xff24_2424;
 
 fn draw(img: &Image, levels: &[Image], p: &Placement, w: u32, h: u32, simd: Simd) -> Vec<u32> {
     let mut dst = vec![0; (w * h) as usize];
-    render(img, levels, p, &mut dst, (w, h), BG, simd);
+    render(img, levels, p, &mut dst, (w, h), BG.into(), simd);
     dst
 }
 
@@ -405,4 +405,51 @@ fn extreme_placements() {
         };
         draw(&img, &[], &p, 7, 5, Simd::detect());
     }
+}
+
+#[test]
+fn squares_show_through_transparent_parts_only() {
+    let clear = Image {
+        width: 6,
+        height: 4,
+        pixels: vec![0; 24],
+        opaque: false,
+    };
+    let place = Placement {
+        x: 1,
+        ..fitted(&clear, 6, 4)
+    };
+    let backdrop = Backdrop {
+        color: BG,
+        checker: Some(2),
+    };
+    let mut dst = vec![0; 8 * 4];
+    render(
+        &clear,
+        &[],
+        &place,
+        &mut dst,
+        (8, 4),
+        backdrop,
+        Simd::detect(),
+    );
+    let [a, b] = CHECKER;
+    assert_eq!(dst[..8], [BG, a, b, b, a, a, b, BG]);
+    assert_eq!(dst[16..24], [BG, b, a, a, b, b, a, BG]);
+
+    let solid = Image {
+        pixels: vec![0xff11_2233; 24],
+        opaque: true,
+        ..clear
+    };
+    render(
+        &solid,
+        &[],
+        &place,
+        &mut dst,
+        (8, 4),
+        backdrop,
+        Simd::detect(),
+    );
+    assert_eq!(dst[..2], [BG, 0xff11_2233]);
 }

@@ -2,10 +2,12 @@
 
 mod exec;
 mod gallery;
+mod live;
 mod marks;
 mod order;
 mod seat;
 mod status;
+mod watching;
 
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -24,10 +26,11 @@ use rivvc::config::Config;
 use rivvc::keymap::Engine;
 use rivvc::order::rename::{self, Rename};
 use rivvc::order::saved::Saver;
-use rivvc::render::{self, CpuRenderer, Renderer};
+use rivvc::render::{self, Backdrop, CpuRenderer, Renderer};
 use rivvc::repeat::Repeat;
 use rivvc::text::{self, TextRenderer};
 use rivvc::view::{Placement, View};
+use rivvc::watch::Watcher;
 
 use crate::trace::{self, trace};
 use crate::wl::conn::{Conn, Event};
@@ -189,18 +192,24 @@ struct Size {
     buffer: (u32, u32),
 }
 
+/// Of the squares behind transparent images, in logical pixels.
+const CHECKER_SIDE: u32 = 8;
+
 /// What the image area of a buffer holds.
 #[derive(Clone, Copy, PartialEq)]
 struct Picture {
     size: Size,
     /// `App::image_serial` at the time.
     image: u64,
+    /// `App::live_frame` at the time.
+    frame: u64,
     placement: Placement,
     /// Height of the bar, and where the image area starts, in buffer pixels.
     bar: u32,
     top: u32,
     /// Sampled without filtering until the levels are there.
     rough: bool,
+    checkerboard: bool,
     /// No file is left to show: there is no image, only a notice.
     empty: bool,
 }
@@ -264,6 +273,8 @@ enum Async {
     /// What renaming would do, and the question to ask, with its number.
     Planned(u64, Result<(String, order::Plan), String>),
     Renamed(Result<Vec<Rename>, rename::Error>),
+    /// Follows the folder, with its number.
+    Watching(u64, io::Result<Watcher>),
 }
 
 /// Hands results to the event loop and wakes it.
@@ -337,6 +348,8 @@ struct App {
     view: View,
     /// Counts the images shown, to tell them apart.
     image_serial: u64,
+    /// The file and size of the latest one.
+    image_of: Option<(u64, (u32, u32))>,
     renderer: CpuRenderer,
     quit: bool,
 
@@ -349,6 +362,8 @@ struct App {
     font_asked: bool,
     /// The font was asked for and has not arrived.
     font_pending: bool,
+    /// Counts the times text began to look different.
+    text_serial: u64,
     /// Shown in the bar until the time.
     message: Option<(String, Instant)>,
     info: status::FileInfo,
@@ -361,6 +376,15 @@ struct App {
     planned: u64,
     /// Quit once the files have been renamed.
     quit_after: bool,
+
+    watching: watching::Watching,
+    slide: Option<watching::Slide>,
+
+    live: Option<live::Live>,
+    /// The `image_serial` it was started for.
+    live_for: u64,
+    /// Counts the pictures it has given.
+    live_frame: u64,
 }
 
 /// Opens the window and runs until it is closed. `decoded` reaches the end of
@@ -417,6 +441,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         browser: None,
         view: View::new(1, 1, 1, 1),
         image_serial: 0,
+        image_of: None,
         renderer: CpuRenderer,
         quit: false,
         results: mpsc::channel(),
@@ -424,6 +449,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         text: None,
         font_asked: false,
         font_pending: false,
+        text_serial: 0,
         message: None,
         info: status::FileInfo::default(),
         gallery,
@@ -431,6 +457,11 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         renaming: order::Renaming::default(),
         planned: 0,
         quit_after: false,
+        watching: watching::Watching::default(),
+        slide: None,
+        live: None,
+        live_for: 0,
+        live_frame: 0,
     };
     if app.config.exec_disabled {
         app.notify("key bindings could not all be read: exec is off".into());
@@ -474,6 +505,8 @@ impl App {
             self.expire_message();
             self.keys_tick();
             self.repeat_tick();
+            self.slide_tick();
+            self.live_tick();
             let drew = self.draw()?;
             if let Err(e) = self.conn.flush() {
                 return Err(self.write_error(e));
@@ -493,6 +526,7 @@ impl App {
             if self.shown.is_some() {
                 self.load_keymap();
             }
+            self.watch();
 
             // Further event sources join this array.
             let watch = |fd| libc::pollfd {
@@ -508,6 +542,8 @@ impl App {
                 watch(browser_fd),
                 watch(self.wake.0.as_raw_fd()),
                 watch(self.gallery.fd()),
+                watch(self.watching.fd()),
+                watch(self.text.as_ref().and_then(|t| t.fd()).unwrap_or(-1)),
             ];
             let timeout = self.timeout(Instant::now());
             // SAFETY: a valid array of the given length; negative fds are ignored.
@@ -537,11 +573,26 @@ impl App {
                     self.image_changed();
                 }
             }
-            if fds[2].revents != 0 && self.browser.as_mut().is_some_and(Browser::process) {
-                self.image_changed();
+            if fds[2].revents != 0
+                && let Some(browser) = &mut self.browser
+            {
+                let changed = browser.process();
+                let notice = browser.take_notice();
+                if changed {
+                    self.image_changed();
+                }
+                if let Some(notice) = notice {
+                    self.notify(notice);
+                }
             }
             if fds[4].revents != 0 {
                 self.gallery.take();
+            }
+            if fds[5].revents != 0 {
+                self.folder_changed();
+            }
+            if fds[6].revents != 0 && self.text.as_mut().is_some_and(|t| t.process()) {
+                self.text_serial += 1;
             }
             if fds[0].revents != 0 {
                 open = self
@@ -585,6 +636,7 @@ impl App {
                 Async::NotSaved(e) => self.notify(format!("order not saved: {e}")),
                 Async::Planned(serial, plan) => self.planned(serial, plan),
                 Async::Renamed(result) => self.renamed(result),
+                Async::Watching(serial, watcher) => self.watching(serial, watcher),
                 Async::Font(Ok(text)) => {
                     self.font_pending = false;
                     if text.is_fallback() {
@@ -610,7 +662,13 @@ impl App {
         let repeat = self.repeat.deadline().map(until);
         let keys = self.engine.deadline().map(until);
         let message = self.message.as_ref().map(|&(_, at)| until(at));
-        let due = repeat.into_iter().chain(keys).chain(message);
+        let slide = self.slide_deadline().map(until);
+        let due = repeat
+            .into_iter()
+            .chain(keys)
+            .chain(message)
+            .chain(slide)
+            .chain(self.live_deadline().map(until));
         due.min().unwrap_or(-1)
     }
 
@@ -945,7 +1003,12 @@ impl App {
         // Started in the gallery, there may be none yet.
         if browser.has_image() {
             let image = browser.image();
-            self.view.set_image(image.width, image.height);
+            let of = Some((browser.current(), (image.width, image.height)));
+            // A file that changed is looked at as before.
+            if self.image_of != of {
+                self.view.set_image(image.width, image.height);
+                self.image_of = of;
+            }
             self.image_serial += 1;
         }
         self.set_title();
@@ -1049,6 +1112,7 @@ impl App {
             picture: Picture {
                 size,
                 image: self.image_serial,
+                frame: self.live_frame,
                 placement,
                 bar,
                 top: match self.config.bar.position {
@@ -1056,6 +1120,7 @@ impl App {
                     Position::Bottom => 0,
                 },
                 rough,
+                checkerboard: !empty && self.config.viewer.checkerboard,
                 empty,
             },
             // Until the font arrives, the bar's place is left blank.
@@ -1096,18 +1161,31 @@ impl App {
             } else {
                 let levels = browser.levels().map_or(&[][..], |l| l.as_slice());
                 let from = picture.top as usize * w as usize;
-                self.renderer.render(
-                    browser.image(),
-                    levels,
-                    &Placement {
+                let still = || {
+                    let place = Placement {
                         antialias: picture.placement.antialias && !picture.rough,
                         ..picture.placement
-                    },
+                    };
+                    (&**browser.image(), levels, place)
+                };
+                // That of another image is stopped before drawing.
+                let live = self.live.as_ref();
+                let live = live.and_then(|l| l.picture(&picture.placement, (w, area)));
+                let (image, levels, place) =
+                    live.map_or_else(still, |(image, place)| (image, &[][..], place));
+                self.renderer.render(
+                    image,
+                    levels,
+                    &place,
                     &mut buffer.map.pixels_mut()[from..],
                     w,
                     area,
-                    // The window itself is opaque.
-                    self.config.background | 0xff00_0000,
+                    Backdrop {
+                        // The window itself is opaque.
+                        color: self.config.background | 0xff00_0000,
+                        checker: (picture.checkerboard)
+                            .then(|| (CHECKER_SIDE * scale).div_ceil(120)),
+                    },
                 );
             }
             buffer.holds = Some(picture);

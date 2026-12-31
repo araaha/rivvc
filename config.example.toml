@@ -16,6 +16,10 @@ memory_limit = 512
 adjacent = false
 # true: the zoom mode carries over from one image to the next.
 keep_zoom = false
+# true: squares show through the transparent parts of an image.
+checkerboard = false
+# Seconds each image stays in the slideshow, 1 to 86400.
+slideshow_delay = 5
 
 # Font of the status bar.
 [font]

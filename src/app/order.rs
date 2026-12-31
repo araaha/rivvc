@@ -1,8 +1,6 @@
 //! Reordering in the gallery, saving the order, and renaming the files to it.
 
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
@@ -43,16 +41,12 @@ pub(super) struct Plan {
 
 /// What this program can tell is an image. Others in the list, as a text file
 /// among the photos, are not to be renamed.
-fn is_image(path: &Path) -> io::Result<bool> {
-    let mut head = Vec::new();
-    File::open(path)?.take(64).read_to_end(&mut head)?;
-    Ok(decode::sniff(&head).is_some())
-}
-
 fn plan(folder: &Path, files: &[PathBuf]) -> Result<Plan, String> {
     let mut names = Vec::with_capacity(files.len());
     for file in files {
-        let image = is_image(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let image = decode::format_of(file)
+            .map(|f| f.is_some())
+            .map_err(|e| format!("{}: {e}", file.display()))?;
         names.extend(file.file_name().filter(|_| image).map(OsString::from));
     }
     let changes = rename::plan(folder, &names).map_err(|e| e.to_string())?;
@@ -137,7 +131,7 @@ impl App {
     }
 
     /// Has the order saved, if it is that of a folder.
-    fn save_order(&mut self) {
+    pub(super) fn save_order(&mut self) {
         let Some(browser) = &self.browser else {
             return;
         };
@@ -286,15 +280,23 @@ impl App {
             .name("rivvc-rename".into())
             .spawn(move || sender.send(Async::Renamed(rename::rename(&folder, &names))));
         match worker {
-            Ok(thread) => self.renaming = Renaming::Running(thread),
+            Ok(thread) => {
+                self.renaming = Renaming::Running(thread);
+                // These changes are not news.
+                self.unwatch();
+            }
             Err(e) => self.notify(format!("not renamed: {e}")),
         }
+    }
+
+    pub(super) fn is_renaming(&self) -> bool {
+        matches!(self.renaming, Renaming::Running(_))
     }
 
     /// Whether `action` has to wait for the renaming, which is told: it could
     /// use a name that is about to change. Quitting happens after it.
     pub(super) fn wait_for_rename(&mut self, action: &Action) -> bool {
-        if !matches!(self.renaming, Renaming::Running(_)) {
+        if !self.is_renaming() {
             return false;
         }
         let harmless = action.navigates()

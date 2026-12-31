@@ -12,6 +12,8 @@
 //! memory_limit = 512            # MB of decoded images kept
 //! adjacent = false              # one file argument browses its folder
 //! keep_zoom = false             # zoom carries over between images
+//! checkerboard = false          # squares behind transparent images
+//! slideshow_delay = 5           # seconds, 1 to 86400
 //! [font]
 //! family = "MesloLGS NF"        # a family name or the path of a font file
 //! size = 14                     # 4 to 200; integer or float
@@ -115,6 +117,9 @@ impl Default for Config {
     }
 }
 
+/// Seconds in a day.
+const MAX_DELAY: i64 = 86_400;
+
 /// The image viewer itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Viewer {
@@ -124,6 +129,10 @@ pub struct Viewer {
     pub adjacent: bool,
     /// The zoom mode carries over from one image to the next.
     pub keep_zoom: bool,
+    /// Squares show through the transparent parts of an image.
+    pub checkerboard: bool,
+    /// Seconds an image stays in the slideshow.
+    pub slideshow_delay: u64,
 }
 
 impl Default for Viewer {
@@ -132,6 +141,8 @@ impl Default for Viewer {
             memory_limit: 512,
             adjacent: false,
             keep_zoom: false,
+            checkerboard: false,
+            slideshow_delay: 5,
         }
     }
 }
@@ -345,6 +356,11 @@ impl Viewer {
             "memory_limit" => set(&mut self.memory_limit, w.limit(entry)),
             "adjacent" => set(&mut self.adjacent, w.boolean(entry)),
             "keep_zoom" => set(&mut self.keep_zoom, w.boolean(entry)),
+            "checkerboard" => set(&mut self.checkerboard, w.boolean(entry)),
+            "slideshow_delay" => {
+                let delay = w.integer(entry, 1, MAX_DELAY).map(|n| n as u64);
+                set(&mut self.slideshow_delay, delay);
+            }
             _ => w.unknown(entry.pos, &entry.value, &entry.key),
         }
     }

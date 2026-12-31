@@ -203,7 +203,10 @@ impl App {
         let Some(browser) = &mut self.browser else {
             return;
         };
-        if !ran.gone.is_empty() && browser.remove(&ran.gone) {
+        // Watching the folder may have told where they are by now.
+        let missing = |&i: &usize| browser.paths()[i].symlink_metadata().is_err();
+        let gone: Vec<usize> = ran.gone.into_iter().filter(missing).collect();
+        if !gone.is_empty() && browser.vanish(&gone) {
             self.image_changed();
         }
     }

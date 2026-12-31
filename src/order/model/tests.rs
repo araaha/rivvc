@@ -208,13 +208,16 @@ fn renames() {
     m.set_cursor(1);
     m.toggle_mark();
     let b = m.cursor_id().unwrap();
-    assert_eq!(m.rename(OsStr::new("b"), OsStr::new("z")), Some(1..2));
-    assert_eq!((shown(&m), m.cursor_id()), ("azcd".into(), Some(b)));
-    assert!(m.is_marked(b) && !m.is_natural());
+    assert_eq!(m.rename(OsStr::new("b"), OsStr::new("z")), Some(1..4));
+    // A natural order stays one.
+    assert_eq!((shown(&m), m.cursor_id()), ("acdz".into(), Some(b)));
+    assert!(m.is_marked(b) && m.is_natural());
+    m.move_to_start();
+    assert_eq!(shown(&m), "zacd");
     // A swap is atomic.
     let a = m.id_of(OsStr::new("a")).unwrap();
     m.apply_renames(&[(os("a"), os("z")), (os("z"), os("a"))]);
-    assert_eq!(shown(&m), "zacd");
+    assert_eq!(shown(&m), "azcd");
     assert_eq!(m.id_of(OsStr::new("z")), Some(a));
     assert_eq!(m.cursor_id(), Some(b));
     // Over an existing name.
@@ -236,10 +239,10 @@ fn external_changes_reach_the_cut() {
     m.remove(OsStr::new("c"));
     m.add(os("f"));
     assert_eq!(text(&m, m.cut_ids()), "x");
-    assert_eq!(full(&m), "axdef");
+    assert_eq!(full(&m), "adefx");
     m.rename(OsStr::new("e"), OsStr::new("x"));
     assert!(m.cut_ids().is_empty());
-    assert_eq!(shown(&m), "adxf");
+    assert_eq!(shown(&m), "adfx");
 }
 
 #[test]

@@ -1,7 +1,5 @@
 //! What the status bar shows, its font, and short messages.
 
-use std::fs::File;
-use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::thread;
@@ -32,6 +30,10 @@ pub(super) struct BarState {
     modified: bool,
     visual: bool,
     keys: String,
+    /// Tells changes of names apart.
+    revision: u64,
+    /// `App::text_serial`.
+    text: u64,
     pub message: Option<String>,
 }
 
@@ -47,11 +49,8 @@ pub(super) struct FileInfo {
 
 fn file_info(image: u64, path: &Path, sniff: bool) -> FileInfo {
     let metadata = path.metadata().ok().filter(|m| m.is_file());
-    let format = metadata.as_ref().filter(|_| sniff).and_then(|_| {
-        let mut head = [0; 16];
-        let n = File::open(path).ok()?.read(&mut head).ok()?;
-        decode::sniff(&head[..n])
-    });
+    let format =
+        (metadata.as_ref().filter(|_| sniff)).and_then(|_| decode::format_of(path).ok().flatten());
     FileInfo {
         image,
         size: metadata.as_ref().map(|m| m.len()),
@@ -145,6 +144,8 @@ impl App {
             modified: browser.folder().is_some() && !browser.order().is_natural(),
             visual: browser.order().is_visual(),
             keys: self.engine.pending().to_owned(),
+            revision: browser.revision(),
+            text: self.text_serial,
             message: match self.prompt() {
                 Some(prompt) => Some(prompt.to_owned()),
                 None => self.message.as_ref().map(|(m, _)| m.clone()),

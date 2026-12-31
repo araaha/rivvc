@@ -57,6 +57,46 @@ pub fn warm_up() {
     par::warm_up();
 }
 
+/// What is behind an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backdrop {
+    /// Around it, and what its transparent parts show.
+    pub color: u32,
+    /// They show squares of this many pixels instead.
+    pub checker: Option<u32>,
+}
+
+/// The two greys of the squares.
+const CHECKER: [u32; 2] = [0xff66_6666, 0xff99_9999];
+
+impl From<u32> for Backdrop {
+    fn from(color: u32) -> Self {
+        Self {
+            color,
+            checker: None,
+        }
+    }
+}
+
+impl Backdrop {
+    /// Puts premultiplied pixels, which start at (`x`, `y`) of the output,
+    /// over it.
+    fn behind(self, row: &mut [u32], x: usize, y: usize) {
+        let Some(side) = self.checker.map(|s| s.max(1) as usize) else {
+            return scale::composite(row, self.color);
+        };
+        let mut rest = row;
+        let mut x = x;
+        while !rest.is_empty() {
+            let run = (side - x % side).min(rest.len());
+            let (cell, after) = rest.split_at_mut(run);
+            scale::composite(cell, CHECKER[(x / side + y / side) % 2]);
+            rest = after;
+            x += run;
+        }
+    }
+}
+
 pub trait Renderer {
     /// Draws `img` as `place` says into `dst` (`dst_w` * `dst_h` pixels,
     /// stride `dst_w`), composited over `bg`. The output is opaque. `levels`
@@ -72,12 +112,20 @@ pub trait Renderer {
         dst: &mut [u32],
         dst_w: u32,
         dst_h: u32,
-        bg: u32,
+        bg: Backdrop,
     );
 
     /// [`Renderer::render`] with the image scaled to fit and centred.
     fn render_fit(&mut self, img: &Image, dst: &mut [u32], dst_w: u32, dst_h: u32, bg: u32) {
-        self.render(img, &[], &fitted(img, dst_w, dst_h), dst, dst_w, dst_h, bg);
+        self.render(
+            img,
+            &[],
+            &fitted(img, dst_w, dst_h),
+            dst,
+            dst_w,
+            dst_h,
+            bg.into(),
+        );
     }
 }
 
@@ -93,7 +141,7 @@ impl Renderer for CpuRenderer {
         dst: &mut [u32],
         dst_w: u32,
         dst_h: u32,
-        bg: u32,
+        bg: Backdrop,
     ) {
         render(img, levels, place, dst, (dst_w, dst_h), bg, Simd::detect());
     }
@@ -175,10 +223,14 @@ fn render(
     place: &Placement,
     dst: &mut [u32],
     (dst_w, dst_h): (u32, u32),
-    bg: u32,
+    backdrop: Backdrop,
     simd: Simd,
 ) {
-    let bg = bg | 0xff00_0000;
+    let bg = backdrop.color | 0xff00_0000;
+    let backdrop = Backdrop {
+        color: bg,
+        ..backdrop
+    };
     let len = dst_w as usize * dst_h as usize;
     let dst = &mut dst[..len];
     if len == 0 {
@@ -248,6 +300,7 @@ fn render(
                 let (out, right) = rest.split_at_mut(columns.len());
                 left.fill(bg);
                 right.fill(bg);
+                let line = y;
                 let y = y - lines.start;
                 match &sampling {
                     Sampling::Copy { y: top, .. } => {
@@ -264,7 +317,7 @@ fn render(
                     }
                 }
                 if !img.opaque {
-                    scale::composite(out, bg);
+                    backdrop.behind(out, columns.start, line);
                 }
             }
         },

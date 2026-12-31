@@ -1062,10 +1062,11 @@ fn files_come_go_and_get_other_names_at_once() {
     );
     let applied = f.browser.apply(&changes);
     assert!(applied.list && !applied.image && applied.modified.is_empty());
-    assert_eq!(listed(&f.browser), ["0", "3", "2", "7", "9", "10"]);
+    // Still in natural order, where each id goes on meaning its file.
+    assert_eq!(listed(&f.browser), ["0", "2", "3", "7", "9", "10"]);
+    assert_eq!(f.browser.path_of(2), Some(Path::new("3")));
     assert_eq!(f.browser.name(), "0");
     f.settle();
-    // Each id goes on meaning its file.
     f.browser.navigate(Nav::Last);
     while f.browser.is_pending() {
         f.wait();

@@ -103,6 +103,10 @@ impl Gallery {
         self.scheduler.as_ref().map_or(-1, Scheduler::fd)
     }
 
+    pub fn scheduler(&self) -> Option<&Scheduler> {
+        self.scheduler.as_ref()
+    }
+
     /// Clears the wakeup; `draw` asks for what it needs.
     pub fn take(&self) {
         if let Some(scheduler) = &self.scheduler {
@@ -222,6 +226,7 @@ impl Gallery {
                 None if browser.is_bad(id) || scheduler.is_some_and(|s| s.is_failed(id)) => {
                     Thumb::Failed
                 }
+                None if scheduler.is_some_and(|s| s.is_on_demand(id)) => Thumb::OnDemand,
                 None => Thumb::Loading,
             };
             tiles.push(Tile {
@@ -378,7 +383,13 @@ impl App {
             | Action::RotateRight
             | Action::FlipHorizontal
             | Action::FlipVertical
-            | Action::ToggleAntialiasing => {}
+            | Action::ToggleAntialiasing
+            | Action::ToggleCheckerboard
+            | Action::ToggleAnimation
+            | Action::FrameNext
+            | Action::FramePrevious
+            | Action::Slideshow
+            | Action::Alternate => {}
             _ => return false,
         }
         true
@@ -555,10 +566,12 @@ impl App {
             picture: Picture {
                 size,
                 image: 0,
+                frame: 0,
                 placement: self.view.placement(),
                 bar,
                 top,
                 rough: false,
+                checkerboard: false,
                 empty: false,
             },
             bar: if bar > 0 && self.text.is_some() {

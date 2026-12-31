@@ -571,9 +571,11 @@ impl Model {
         self.apply_renames(&[(old.to_os_string(), new.to_os_string())])
     }
 
-    /// Renames that happened at once, so that names may be swapped.
+    /// Renames that happened at once, so that names may be swapped. A
+    /// natural order stays one; in another, each file keeps its place.
     pub fn apply_renames(&mut self, renames: &[(OsString, OsString)]) -> Changed {
         self.edit(|model| {
+            let natural = model.is_natural();
             let mut moved = Vec::new();
             let mut added = Vec::new();
             for (old, new) in renames {
@@ -604,6 +606,11 @@ impl Model {
                 model.drop_destroyed();
             }
             model.natural.set(None);
+            if natural {
+                let mut full = std::mem::take(&mut model.full);
+                full.sort_by(|&a, &b| model.compare(a, b));
+                model.full = full;
+            }
             for name in added {
                 if !model.by_name.contains_key(name) {
                     model.insert(name.clone());

@@ -45,6 +45,8 @@ pub struct Style {
 pub enum Thumb {
     Loading,
     Failed,
+    /// Only made when asked for.
+    OnDemand,
     /// Already of the size it is shown at.
     Image(Arc<Image>),
 }
@@ -52,7 +54,9 @@ pub enum Thumb {
 impl PartialEq for Thumb {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Loading, Self::Loading) | (Self::Failed, Self::Failed) => true,
+            (Self::Loading, Self::Loading)
+            | (Self::Failed, Self::Failed)
+            | (Self::OnDemand, Self::OnDemand) => true,
             (Self::Image(a), Self::Image(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -156,20 +160,26 @@ fn draw(band: &mut [u32], width: u32, first: i64, tile: &Tile, style: &Style, sc
             let offset = (w - inner) / 2;
             canvas.fill(x + offset, y + offset, inner, inner, style.placeholder);
         }
-        Thumb::Failed => {
-            // A square with a cross through it.
+        Thumb::OnDemand | Thumb::Failed => {
+            // A square, with a cross through it for a failure.
+            let failed = tile.thumb == Thumb::Failed;
+            let color = if failed {
+                style.failed
+            } else {
+                style.placeholder
+            };
             let inner = side / 2;
             let offset = (w - inner) / 2;
             let (left, top) = (x + offset, y + offset);
             let line = border.max(1);
-            canvas.fill(left, top, inner, line, style.failed);
-            canvas.fill(left, top + inner - line, inner, line, style.failed);
-            canvas.fill(left, top, line, inner, style.failed);
-            canvas.fill(left + inner - line, top, line, inner, style.failed);
-            for i in 0..inner {
+            canvas.fill(left, top, inner, line, color);
+            canvas.fill(left, top + inner - line, inner, line, color);
+            canvas.fill(left, top, line, inner, color);
+            canvas.fill(left + inner - line, top, line, inner, color);
+            for i in 0..if failed { inner } else { 0 } {
                 let row = top + i.min(inner - line);
-                canvas.fill(left + i.min(inner - line), row, line, 1, style.failed);
-                canvas.fill(left + (inner - line - i).max(0), row, line, 1, style.failed);
+                canvas.fill(left + i.min(inner - line), row, line, 1, color);
+                canvas.fill(left + (inner - line - i).max(0), row, line, 1, color);
             }
         }
     }
@@ -295,6 +305,9 @@ mod tests {
         let mut failed = vec![0; 20 * 20];
         paint(&mut failed, 20, &[tile(0, 0, Thumb::Failed)], &STYLE, 1.0);
         assert_eq!(failed[10 * 20 + 10], STYLE.failed, "the cross");
+        paint(&mut failed, 20, &[tile(0, 0, Thumb::OnDemand)], &STYLE, 1.0);
+        assert_eq!(failed[10 * 20 + 10], STYLE.background, "only an outline");
+        assert!(failed.contains(&STYLE.placeholder));
 
         // Repainting one cell gives the same as painting all.
         let before = buf.clone();

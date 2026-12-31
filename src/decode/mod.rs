@@ -108,6 +108,40 @@ pub fn is_svg_file(path: &Path) -> Result<bool, DecodeError> {
     Ok(svg)
 }
 
+/// The format of a file, by its content, reading little of it if possible.
+pub fn format_of(path: &Path) -> Result<Option<Format>, DecodeError> {
+    let (file, _) = open_file(path)?;
+    let mut head = Vec::new();
+    file.take(64).read_to_end(&mut head)?;
+    match sniff(&head) {
+        Some(format) if !head.starts_with(b"\x1f\x8b") => Ok(Some(format)),
+        _ => Ok(is_svg_file(path)?.then_some(Format::Svg)),
+    }
+}
+
+/// How much of a file `may_animate` wants to see.
+pub const HEAD: usize = 256;
+
+/// Whether it is worth opening a file as an animation, by its first [`HEAD`]
+/// bytes.
+pub fn may_animate(head: &[u8]) -> bool {
+    match sniff(head) {
+        Some(Format::Gif | Format::Jxl) => true,
+        // A flag of the extended header.
+        Some(Format::Webp) => {
+            head.get(12..16) == Some(b"VP8X") && head.get(20).is_some_and(|f| f & 2 != 0)
+        }
+        Some(Format::Avif) => {
+            let size = head
+                .first_chunk()
+                .map_or(0, |s| u32::from_be_bytes(*s) as usize);
+            let brands = &head[8..size.clamp(8, head.len())];
+            brands.chunks(4).any(|b| b == b"avis")
+        }
+        _ => false,
+    }
+}
+
 /// Reads and decodes a file the user has asked to see, SVG included.
 pub fn decode_opened_file(path: &Path) -> Result<Image, DecodeError> {
     decode_opened_bytes(&read_file(path)?)

@@ -263,7 +263,7 @@ impl App {
 
     /// The image to show has been drawn, and the compositor wants the next
     /// frame.
-    fn image_on_screen(&self) -> bool {
+    pub(super) fn image_on_screen(&self) -> bool {
         self.browser.as_ref().is_some_and(|b| !b.is_pending())
             && self
                 .shown
@@ -356,8 +356,22 @@ impl App {
             | Action::Undo
             | Action::Redo => self.order_act(action, count),
             Action::WriteOrder => self.write_order(),
-            // Slideshow, reloading and the rest do not exist yet.
-            _ => self.show_message("not implemented yet".into()),
+            Action::Reload => self.reload(),
+            Action::Alternate => self.alternate(),
+            Action::Slideshow => self.toggle_slideshow(),
+            Action::ToggleCheckerboard => {
+                let on = &mut self.config.viewer.checkerboard;
+                *on = !*on;
+            }
+            Action::ToggleAnimation => self.toggle_animation(),
+            // Only in the gallery.
+            Action::Move(_)
+            | Action::PageUp
+            | Action::PageDown
+            | Action::ThumbLarger
+            | Action::ThumbSmaller => {}
+            Action::FrameNext => self.step_frame(true),
+            Action::FramePrevious => self.step_frame(false),
         }
     }
 
