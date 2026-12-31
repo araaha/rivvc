@@ -10,8 +10,11 @@ use rivvc::action::Exec;
 
 use super::{App, Async};
 
-/// Which image the user can see, to keep commands off any other. Images, and
-/// the cells of the gallery, are told apart by `App::sight_id`; zero is none.
+/// Which files are marked: changes to the marks, and to the list.
+pub(super) type Listing = (u64, u64);
+
+/// What the user can see, to keep commands off anything else. Images, and the
+/// cells of the gallery, are told apart by `App::sight_id`; zero is none.
 #[derive(Default)]
 pub(super) struct Sight {
     /// That of the latest frame the compositor has shown.
@@ -19,20 +22,31 @@ pub(super) struct Sight {
     /// The one seen when the pending keys were typed; zero if it changed
     /// between them.
     typed: u64,
+    /// The marks that frame told all of, if it did, and the same when typed.
+    seen_marks: Option<Listing>,
+    typed_marks: Option<Listing>,
 }
 
 impl Sight {
-    /// A frame showing `image` has been presented.
-    pub fn presented(&mut self, image: u64) {
+    /// A frame showing `image` has been presented. `marks` is what it showed
+    /// to be marked: the count, or every marked cell, or that nothing is.
+    pub fn presented(&mut self, image: u64, marks: Option<Listing>) {
         self.seen = image;
+        self.seen_marks = marks;
     }
 
     /// A key has arrived, which `continues` a pending sequence or starts one.
     pub fn key(&mut self, continues: bool) {
         if !continues {
             self.typed = self.seen;
-        } else if self.typed != self.seen {
+            self.typed_marks = self.seen_marks;
+            return;
+        }
+        if self.typed != self.seen {
             self.typed = 0;
+        }
+        if self.typed_marks != self.seen_marks {
+            self.typed_marks = None;
         }
     }
 
@@ -43,14 +57,23 @@ impl Sight {
 }
 
 /// Why a command may not run now: it would act on a file that is not the one
-/// the user sees or is heading for.
-fn refusal(sight: &Sight, image: u64, pending: bool, gone: bool) -> Option<&'static str> {
+/// the user sees or is heading for, or, with `marks` given for a command that
+/// takes `{files}`, on other files than were shown as marked.
+fn refusal(
+    sight: &Sight,
+    image: u64,
+    marks: Option<Listing>,
+    pending: bool,
+    gone: bool,
+) -> Option<&'static str> {
     if gone {
         Some("not run: no file left")
     } else if pending {
         Some("not run: another image is loading")
     } else if !sight.allows(image) {
         Some("not run: the image was not on screen yet")
+    } else if marks.is_some_and(|m| sight.typed_marks != Some(m)) {
+        Some("not run: the marked files were not shown yet")
     } else {
         None
     }
@@ -118,33 +141,57 @@ fn run(
 }
 
 impl App {
-    /// Without marks, `{files}` is the current file. Runs only if that is the
-    /// one on screen, no navigation is waiting, and no command is running on it.
+    pub(super) fn listing(&self) -> Listing {
+        self.browser
+            .as_ref()
+            .map_or((0, 0), |b| (b.order().marks_revision(), b.revision()))
+    }
+
+    /// `{files}` is the marked files, or the current one without marks; `{file}`
+    /// is the current one. Runs only if that is the one on screen, the screen
+    /// told what is marked if `{files}` is used, no navigation is waiting, and
+    /// no command is running on any of the files.
     pub(super) fn exec(&mut self, exec: &Exec) {
         let Some(browser) = &self.browser else {
             return;
         };
         let (pending, gone) = (browser.is_pending(), self.is_empty());
-        if let Some(why) = refusal(&self.sight, self.sight_id(), pending, gone) {
+        let marks = exec.takes_files().then(|| self.listing());
+        if let Some(why) = refusal(&self.sight, self.sight_id(), marks, pending, gone) {
             return self.notify(why.into());
         }
         let file = self.selected().and_then(|id| browser.path_of(id));
         let Some(file) = file.map(Path::to_path_buf) else {
             return;
         };
-        if self.running.contains(&file) {
+        let order = browser.order();
+        let mut files: Vec<PathBuf> = Vec::new();
+        if exec.takes_files() {
+            let marked = order.ids().iter().filter(|&&id| order.is_marked(id));
+            files.extend(marked.filter_map(|&id| browser.path_of(id).map(Path::to_path_buf)));
+        }
+        if files.is_empty() {
+            files.push(file.clone());
+        }
+        let argv = exec.argv(&file, &files);
+        if exec.takes_file() && !files.contains(&file) {
+            files.push(file);
+        }
+        if files.iter().any(|f| self.running.contains(f)) {
             return;
         }
-        let argv = exec.argv(&file, std::slice::from_ref(&file));
         let paths = browser.paths().to_vec();
         let Some(sender) = self.sender() else {
             return;
         };
-        let files = vec![file.clone()];
-        if run(argv, files, paths, move |ran| {
+        if run(argv, files.clone(), paths, move |ran| {
             sender.send(Async::Ran(ran));
         }) {
-            self.running.insert(file);
+            self.running.extend(files);
+            // The selection has been acted on.
+            if let Some(browser) = &mut self.browser {
+                browser.order_mut().end_visual(true);
+            }
         }
     }
 
@@ -175,15 +222,15 @@ mod tests {
         let mut sight = Sight::default();
         sight.key(false);
         assert!(!sight.allows(1), "nothing presented");
-        sight.presented(1);
+        sight.presented(1, None);
         assert!(!sight.allows(1), "typed before it was presented");
         sight.key(false);
         assert!(sight.allows(1));
         assert!(!sight.allows(2), "the next one is not on screen yet");
-        sight.presented(2);
+        sight.presented(2, None);
         assert!(!sight.allows(2), "a binding that waited");
         sight.key(true);
-        sight.presented(2);
+        sight.presented(2, None);
         assert!(!sight.allows(2), "keys typed across a change");
         sight.key(false);
         assert!(sight.allows(2));
@@ -192,12 +239,35 @@ mod tests {
     #[test]
     fn refuses_while_loading_or_without_a_file() {
         let mut sight = Sight::default();
-        sight.presented(1);
+        sight.presented(1, None);
         sight.key(false);
-        assert_eq!(refusal(&sight, 1, false, false), None);
-        assert!(refusal(&sight, 1, true, false).is_some());
-        assert!(refusal(&sight, 1, false, true).is_some());
-        assert!(refusal(&sight, 2, false, false).is_some());
+        assert_eq!(refusal(&sight, 1, None, false, false), None);
+        assert!(refusal(&sight, 1, None, true, false).is_some());
+        assert!(refusal(&sight, 1, None, false, true).is_some());
+        assert!(refusal(&sight, 2, None, false, false).is_some());
+    }
+
+    #[test]
+    fn marked_files_must_have_been_shown() {
+        let mut sight = Sight::default();
+        let refused = |sight: &Sight, marks| refusal(sight, 1, Some(marks), false, false);
+        sight.presented(1, Some((1, 0)));
+        sight.key(false);
+        assert_eq!(refused(&sight, (1, 0)), None);
+        assert!(refused(&sight, (2, 0)).is_some(), "marked since");
+        assert!(refused(&sight, (1, 1)).is_some(), "the list changed");
+        sight.presented(1, Some((2, 0)));
+        assert!(refused(&sight, (2, 0)).is_some(), "shown after the keys");
+        sight.key(true);
+        assert!(refused(&sight, (2, 0)).is_some(), "changed mid-sequence");
+        assert!(refused(&sight, (1, 0)).is_some(), "changed mid-sequence");
+        sight.key(false);
+        assert_eq!(refused(&sight, (2, 0)), None);
+        // A frame that does not tell them, as without the bar.
+        sight.presented(1, None);
+        sight.key(false);
+        assert!(refused(&sight, (2, 0)).is_some());
+        assert_eq!(refusal(&sight, 1, None, false, false), None);
     }
 
     #[test]

@@ -30,9 +30,31 @@ keyboard only:
 | `gg` / `G` | first / last |
 | `=` / `-` (also keypad) | larger / smaller thumbnails |
 | `Enter` | view the image |
+| `[m` / `]m` | previous / next marked |
 
 Thumbnails are cached in `$XDG_CACHE_HOME/rivvc` (or `~/.cache/rivvc`) and are
 prepared while you look at images; see `[thumbnails]` in the example.
+
+## Marks
+
+These work in the viewer and the gallery. The bar tells how many files are
+marked, and the gallery outlines them.
+
+| Keys | What they do |
+|---|---|
+| `m` | mark or unmark the file |
+| `Tab` / `Shift+Tab` | mark and go on / go back and unmark |
+| `M` | mark everything from the last file marked or unmarked with these to this one |
+| `v` | visual selection: mark from here to wherever you go; `v` again keeps it, `Esc` undoes it |
+| `Ctrl+m` | invert the marks |
+| `Ctrl+u` | unmark all |
+| `N` | next marked file; `]m` too in the gallery |
+| `P` | previous marked file in the viewer; `[m` in the gallery |
+| `D` | remove the marked files, or this one, from the list; nothing happens on disk |
+| `Q` | print the paths of the marked files, or this one, one per line, and quit |
+
+Any other change to the marks, leaving for the other view, or running a command
+on them ends a visual selection and keeps it. Nothing wraps around.
 
 ## Configuration
 
@@ -63,9 +85,14 @@ and then nothing is bound to `exec`, `X` included.
 | `a` | antialiasing |
 | `f` | fullscreen |
 | `Ctrl+s` | status bar |
-| `X` | run `garbage put` on the file (moves it to the trash) |
+| `X` | run `garbage put` on the marked files, or this one (moves them to the trash) |
 
-`X` does nothing but say so while another image is loading. When no file is
-left, the window says that.
+`X` acts only on what you were shown when you typed it. It does nothing but say
+so while another image is loading, or if the image or the marks had changed and
+were not on screen yet (say `m` and `X` at once). Marked files can be out of
+sight, so their number has to have been in the bar; with the bar hidden, `X`
+needs every marked file to be fully in sight in the gallery, and does not run on
+marks in the viewer. A command whose files another one is still working on is
+ignored. When no file is left, the window says that.
 
 A count before a key repeats it: `5n`, `10l`, `3=`; `5G` goes to the fifth file.

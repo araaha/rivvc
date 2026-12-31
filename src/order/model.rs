@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
@@ -27,6 +27,13 @@ struct Entry {
     cut: bool,
 }
 
+/// A selection in progress, from `anchor` to the cursor.
+struct Visual {
+    anchor: usize,
+    /// What was marked when it began.
+    before: HashSet<u64>,
+}
+
 #[derive(Default)]
 pub struct Model {
     /// Indexed by id; ids are never reused.
@@ -39,6 +46,11 @@ pub struct Model {
     cursor: usize,
     cursor_id: Option<u64>,
     marks: usize,
+    /// Counts the changes to which entries are marked.
+    marks_revision: u64,
+    /// The entry marking a range starts at.
+    anchor: Option<u64>,
+    visual: Option<Visual>,
     undo: VecDeque<Vec<u64>>,
     redo: Vec<Vec<u64>>,
     natural: Cell<Option<bool>>,
@@ -117,6 +129,89 @@ impl Model {
         self.marks
     }
 
+    /// Changes whenever another set of entries is marked.
+    pub fn marks_revision(&self) -> u64 {
+        self.marks_revision
+    }
+
+    /// The position of the `count`th marked entry after `pos`, or before it,
+    /// or of the last one there is. Nothing wraps around.
+    pub fn marked_beyond(&self, pos: usize, forward: bool, count: usize) -> Option<usize> {
+        let ids = self.ids();
+        let marked = |&p: &usize| self.is_marked(ids[p]);
+        let last = count.checked_sub(1)?;
+        if forward {
+            let found = (pos.saturating_add(1)..ids.len()).filter(marked);
+            found.take(last.saturating_add(1)).last()
+        } else {
+            let found = (0..pos.min(ids.len())).rev().filter(marked);
+            found.take(last.saturating_add(1)).last()
+        }
+    }
+
+    pub fn is_visual(&self) -> bool {
+        self.visual.is_some()
+    }
+
+    /// Starts marking everything from `pos` to wherever the cursor goes. Any
+    /// change to the list ends this, keeping the marks.
+    pub fn start_visual(&mut self, pos: usize) {
+        if pos >= self.len() {
+            return;
+        }
+        self.visual = None;
+        self.set_cursor(pos);
+        let before = self.ids().iter().copied();
+        let before = before.filter(|&i| self.is_marked(i)).collect();
+        self.visual = Some(Visual {
+            anchor: pos,
+            before,
+        });
+        self.set_mark(pos, true);
+    }
+
+    /// Without `keep`, the marks are again those from before the selection.
+    pub fn end_visual(&mut self, keep: bool) {
+        let Some(visual) = self.visual.take() else {
+            return;
+        };
+        if keep {
+            return;
+        }
+        for pos in 0..self.len() {
+            let marked = visual.before.contains(&self.ids()[pos]);
+            self.set_mark(pos, marked);
+        }
+    }
+
+    /// Makes `pos` where `mark_range` starts.
+    pub fn set_anchor(&mut self, pos: usize) {
+        self.anchor = self.ids().get(pos).copied();
+    }
+
+    /// Marks everything from the anchor to `pos`, which becomes the anchor.
+    /// Returns false without an anchor.
+    pub fn mark_range(&mut self, pos: usize) -> bool {
+        let Some(from) = self.anchor.and_then(|id| self.position_of(id)) else {
+            return false;
+        };
+        if pos >= self.len() {
+            return false;
+        }
+        for p in from.min(pos)..=from.max(pos) {
+            self.set_mark(p, true);
+        }
+        self.set_anchor(pos);
+        true
+    }
+
+    pub fn invert_marks(&mut self) {
+        for pos in 0..self.len() {
+            let marked = self.is_marked(self.ids()[pos]);
+            self.set_mark(pos, !marked);
+        }
+    }
+
     /// Whether the full order is the natural sort of the names.
     pub fn is_natural(&self) -> bool {
         if let Some(natural) = self.natural.get() {
@@ -136,6 +231,15 @@ impl Model {
         }
         self.cursor = new;
         self.cursor_id = Some(self.ids()[new]);
+        // Only between the two can the selection differ.
+        if let Some(visual) = self.visual.take() {
+            let selected = visual.anchor.min(new)..=visual.anchor.max(new);
+            for p in old.min(new)..=old.max(new) {
+                let on = selected.contains(&p) || visual.before.contains(&self.ids()[p]);
+                self.set_mark(p, on);
+            }
+            self.visual = Some(visual);
+        }
         Some(old.min(new)..old.max(new) + 1)
     }
 
@@ -154,6 +258,7 @@ impl Model {
             return None;
         }
         entry.marked = marked;
+        self.marks_revision += 1;
         if marked {
             self.marks += 1;
         } else {
@@ -173,6 +278,7 @@ impl Model {
             entry.marked = false;
         }
         self.marks = 0;
+        self.marks_revision += 1;
         Some(first?..last? + 1)
     }
 
@@ -395,10 +501,24 @@ impl Model {
 
     /// A file disappeared.
     pub fn remove(&mut self, name: &OsStr) -> Changed {
-        let id = self.id_of(name)?;
+        self.remove_all([name])
+    }
+
+    /// Files disappeared.
+    pub fn remove_all<'a>(&mut self, names: impl IntoIterator<Item = &'a OsStr>) -> Changed {
+        let names: Vec<_> = names
+            .into_iter()
+            .filter(|&n| self.by_name.contains_key(n))
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
         self.edit(|model| {
-            model.by_name.remove(name);
-            model.destroy(id);
+            for name in names {
+                if let Some(id) = model.by_name.remove(name) {
+                    model.destroy(id);
+                }
+            }
             model.drop_destroyed();
             Vec::new()
         })
@@ -485,6 +605,7 @@ impl Model {
     fn destroy(&mut self, id: u64) {
         if let Some(entry) = self.entries[id as usize].take() {
             self.marks -= usize::from(entry.marked);
+            self.marks_revision += u64::from(entry.marked);
         }
     }
 
@@ -536,6 +657,8 @@ impl Model {
     /// works out what to redraw. `change` returns the ids to redraw even if
     /// they stay in place.
     fn edit(&mut self, change: impl FnOnce(&mut Self) -> Vec<u64>) -> Changed {
+        // Positions are about to mean other entries.
+        self.visual = None;
         let old = self.ids().to_vec();
         let old_cursor = (self.cursor(), self.cursor_id);
         let touched = change(self);

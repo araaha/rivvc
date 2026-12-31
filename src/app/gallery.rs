@@ -279,6 +279,7 @@ impl App {
         if self.gallery.active == gallery {
             return;
         }
+        browser.order_mut().end_visual(true);
         if gallery {
             browser.enter_gallery();
             self.gallery.active = true;
@@ -345,7 +346,7 @@ impl App {
         true
     }
 
-    fn step(&mut self, by: isize) {
+    pub(super) fn step(&mut self, by: isize) {
         self.move_cursor(|_, at| at.saturating_add_signed(by));
     }
 
@@ -524,6 +525,7 @@ impl App {
             },
             sight: self.sight_id(),
             grid: Some(frame.clone()),
+            listing: self.listing(),
         };
         if self.shown.as_ref() == Some(&next) {
             if self.ack.is_some() {
@@ -565,9 +567,16 @@ impl App {
             let (from, rows) = (from as usize * stride, bar as usize * stride);
             buffer.map.pixels_mut()[from..from + rows].fill(self.config.background | 0xff00_0000);
         }
+        let mut told = false;
         if let Some(state) = &next.bar {
-            self.draw_bar(index, state, bar, ratio);
+            told = self.draw_bar(index, state, bar, ratio);
         }
+        // Without the count, every marked cell has to be in sight.
+        let in_sight = |t: &&Tile| {
+            t.marked && t.rect.y >= 0 && t.rect.y + i64::from(t.rect.h) <= i64::from(area)
+        };
+        let marks = self.browser.as_ref().map_or(0, |b| b.order().mark_count());
+        told |= frame.tiles.iter().filter(in_sight).count() == marks;
         trace!(
             "gallery render {painted} cells, {:.3} ms",
             (trace::now().saturating_sub(start)) as f64 / 1e6
@@ -604,6 +613,7 @@ impl App {
             self.set_title();
         }
         let was_complete = std::mem::replace(&mut self.gallery.complete, complete);
+        self.tell(told, next.listing);
         self.commit(index, size, scale, &damage, next);
         if complete && !was_complete {
             trace!("gallery page complete");

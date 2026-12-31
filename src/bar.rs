@@ -361,6 +361,21 @@ fn layout<'a>(
     segments
 }
 
+/// Whether `module` has something to show and all of it fits in the bar.
+pub fn shows(
+    text: &mut TextRenderer,
+    width: u32,
+    scale: f64,
+    style: &BarStyle,
+    data: &BarData<'_>,
+    module: Module,
+) -> bool {
+    let width = i64::from(width);
+    layout(text, width, scale, style, data)
+        .iter()
+        .any(|s| s.module == module && s.x >= 0 && s.x + s.width <= width)
+}
+
 /// Draws the bar over its part of the buffer and returns that part, which has
 /// zero height if the bar is hidden. A translucent bar blends with what is
 /// there, so the caller redraws that first.

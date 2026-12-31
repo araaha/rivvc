@@ -589,21 +589,19 @@ impl Browser {
     /// true if the image to show changed at once.
     pub fn remove(&mut self, gone: &[usize]) -> bool {
         let was = self.position_of(self.current);
-        let mut positions = Vec::new();
-        for &index in gone {
-            if let Some(position) = self.order.position_of(index as u64) {
-                positions.push(position);
-                self.bad[index] = true;
-            }
+        let wanted: HashSet<u64> = gone.iter().map(|&i| i as u64).collect();
+        let ids = self.order.ids().iter().enumerate();
+        // In ascending order.
+        let (positions, listed): (Vec<usize>, Vec<u64>) =
+            ids.filter(|(_, id)| wanted.contains(id)).unzip();
+        for &id in &listed {
+            self.bad[id as usize] = true;
         }
-        for &index in gone {
-            if let Some(path) = self.paths.get(index) {
-                self.order.remove(path.as_os_str());
-            }
-        }
+        let paths = listed.iter().map(|&id| self.paths[id as usize].as_os_str());
+        self.order.remove_all(paths);
         self.revision += u64::from(!positions.is_empty());
         // Where a position is now.
-        let shift = |p: usize| p - positions.iter().filter(|&&r| r < p).count();
+        let shift = |p: usize| p - positions.partition_point(|&r| r < p);
         self.gap = shift(was);
         if let Some((_, query)) = &mut self.pending {
             query.start = shift(query.start);

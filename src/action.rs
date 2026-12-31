@@ -299,6 +299,16 @@ impl Exec {
         Ok(Self { words })
     }
 
+    /// Whether it acts on the marked files.
+    pub fn takes_files(&self) -> bool {
+        self.words.iter().any(|w| w == FILES)
+    }
+
+    /// Whether it names the current file.
+    pub fn takes_file(&self) -> bool {
+        self.words.iter().any(|w| w.contains(FILE))
+    }
+
     /// The argument vector, program first. `file` is the current file and
     /// `files` the marked ones, or the current one if none is marked.
     pub fn argv(&self, file: &Path, files: &[PathBuf]) -> Vec<OsString> {

@@ -2,6 +2,7 @@
 
 mod exec;
 mod gallery;
+mod marks;
 mod seat;
 mod status;
 
@@ -211,6 +212,8 @@ struct Shown {
     sight: u64,
     /// The cells, if it is the gallery.
     grid: Option<Rc<gallery::Frame>>,
+    /// Makes a change to the marks a new frame, even one that looks the same.
+    listing: exec::Listing,
 }
 
 /// Part of a buffer that differs from what the compositor has.
@@ -305,6 +308,8 @@ struct App {
     frame: Option<u32>,
     shown: Option<Shown>,
     sight: exec::Sight,
+    /// The marks the latest committed frame tells all of.
+    told: Option<exec::Listing>,
     /// Files a command is running on.
     running: HashSet<PathBuf>,
 
@@ -382,6 +387,7 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         frame: None,
         shown: None,
         sight: exec::Sight::default(),
+        told: None,
         running: HashSet::new(),
         keymap: None,
         xkb: None,
@@ -631,7 +637,7 @@ impl App {
                 } else if self.frame == Some(object) {
                     self.frame = None;
                     if let Some(shown) = &self.shown {
-                        self.sight.presented(shown.sight);
+                        self.sight.presented(shown.sight, self.told);
                     }
                 }
                 // The server destroys callbacks; delete_id follows.
@@ -1020,6 +1026,7 @@ impl App {
             },
             sight: self.image_serial,
             grid: None,
+            listing: self.listing(),
         };
         if self.shown.as_ref() == Some(&next) {
             if self.ack.is_some() {
@@ -1076,12 +1083,13 @@ impl App {
         }
         // The compositor already has this picture: only the bar differs.
         let bar_only = !empty && self.shown.as_ref().is_some_and(|s| s.picture == picture);
+        let mut counted = false;
         if let Some(state) = &next.bar {
             let start = if trace::enabled() { trace::now() } else { 0 };
             if empty {
                 self.draw_empty(index, state, ratio);
             } else {
-                self.draw_bar(index, state, bar, ratio);
+                counted = self.draw_bar(index, state, bar, ratio);
             }
             trace!("bar drawn, {:.3} ms", (trace::now() - start) as f64 / 1e6);
         }
@@ -1099,6 +1107,7 @@ impl App {
         } else {
             Damage::ALL
         };
+        self.tell(counted, next.listing);
         self.commit(index, size, scale, &[damage], next);
         Ok(true)
     }

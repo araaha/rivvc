@@ -28,6 +28,7 @@ pub(super) struct BarState {
     /// `App::sight_id`.
     file: u64,
     marks: usize,
+    visual: bool,
     keys: String,
     message: Option<String>,
 }
@@ -133,6 +134,7 @@ impl App {
             loading: browser.is_pending(),
             file: self.sight_id(),
             marks: browser.order().mark_count(),
+            visual: browser.order().is_visual(),
             keys: self.engine.pending().to_owned(),
             message: self.message.as_ref().map(|(m, _)| m.clone()),
         })
@@ -156,8 +158,15 @@ impl App {
         );
     }
 
-    /// Draws the bar into its part of buffer `index`.
-    pub(super) fn draw_bar(&mut self, index: usize, state: &BarState, height: u32, scale: f64) {
+    /// Draws the bar into its part of buffer `index`. Returns whether the
+    /// number of marked files can be read there.
+    pub(super) fn draw_bar(
+        &mut self,
+        index: usize,
+        state: &BarState,
+        height: u32,
+        scale: f64,
+    ) -> bool {
         let gallery = self.gallery.active;
         let selected = self.selected();
         let style = &self.config.bar;
@@ -169,10 +178,10 @@ impl App {
         let (Some(browser), Some(text), Some(buffer)) =
             (&self.browser, &mut self.text, self.buffers.get_mut(index))
         else {
-            return;
+            return false;
         };
         let Some(path) = selected.and_then(|id| browser.path_of(id)) else {
-            return;
+            return false;
         };
         let sniff = has(Module::Format);
         if self.info.image != state.file && (sniff || has(Module::Filesize) || has(Module::Mtime)) {
@@ -197,7 +206,11 @@ impl App {
         // The gallery has no image whose size and scale could be told.
         let image = (!gallery).then(|| browser.image());
         let mut data = BarData {
-            mode: if gallery { "gallery" } else { "viewer" },
+            mode: match (state.visual, gallery) {
+                (true, _) => "visual",
+                (false, true) => "gallery",
+                (false, false) => "viewer",
+            },
             name: &name,
             path: &path,
             index: state.index,
@@ -212,7 +225,8 @@ impl App {
             order_modified: false,
             loading: state.loading,
         };
-        // A message takes the whole bar, whatever modules are configured.
+        // A message takes the whole bar, whatever modules are configured, but
+        // for the count of marks: a command may depend on it.
         let plain;
         let style = match &state.message {
             Some(message) => {
@@ -220,7 +234,11 @@ impl App {
                 plain = BarStyle {
                     left: vec![Module::Name],
                     center: Vec::new(),
-                    right: Vec::new(),
+                    right: if has(Module::Marks) {
+                        vec![Module::Marks]
+                    } else {
+                        Vec::new()
+                    },
                     ..style.clone()
                 };
                 &plain
@@ -228,5 +246,6 @@ impl App {
             None => style,
         };
         bar::draw(text, pixels, w, h, w, scale, style, &data);
+        state.marks > 0 && bar::shows(text, w, scale, style, &data, Module::Marks)
     }
 }

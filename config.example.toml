@@ -85,13 +85,21 @@ background = "folder"
 #
 # exec runs the command directly, never through a shell. {file} is the current
 # file, and a word {files} is each marked file, or the current one. It is
-# refused while another image is loading. If this file has a syntax error or
-# cannot be read, it is ignored and nothing is bound to exec, "X" included.
+# refused while another image is loading, if the current one was not on screen
+# when the keys were typed, and, with {files}, if the marks on screen then (the
+# count in the bar, or without it every marked cell of the gallery) were not the
+# present ones. If this file has a syntax error or cannot be read, it is ignored
+# and nothing is bound to exec, "X" included.
 #
-# Not implemented yet (they do nothing): print-quit, slideshow, reload,
-# remove, alternate, toggle-checkerboard, toggle-animation, frame-next,
-# frame-previous, nudge, toggle-mark, mark-next, unmark-previous, mark-range,
-# invert-marks, unmark-all, next-marked, previous-marked, visual-select, cut,
+# Marks: toggle-mark, mark-next (mark and go on), unmark-previous (go back and
+# unmark; both take a count), mark-range (from the last file so marked to here),
+# invert-marks, unmark-all, next-marked, previous-marked, and visual-select,
+# which marks all from here to wherever you go; again keeps that, cancel undoes
+# it. remove takes the marked files, or the current one, off the list, never off
+# the disk. print-quit writes their paths to stdout and quits.
+#
+# Not implemented yet (they do nothing): slideshow, reload, alternate,
+# toggle-checkerboard, toggle-animation, frame-next, frame-previous, nudge, cut,
 # paste-after, paste-before, move-to-position, move-to-start, move-to-end,
 # undo, redo, write-order.
 [keys]
@@ -109,6 +117,9 @@ timeout = 1000
 "G" = "last"
 "r" = "reload"
 "D" = "remove"
+"<Tab>" = "mark-next"
+"<S-Tab>" = "unmark-previous"
+"v" = "visual-select"
 "m" = "toggle-mark"
 "M" = "mark-range"
 "<C-m>" = "invert-marks"

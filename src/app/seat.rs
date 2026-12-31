@@ -264,7 +264,7 @@ impl App {
             && self.frame.is_none()
     }
 
-    fn navigate(&mut self, nav: Nav) {
+    pub(super) fn navigate(&mut self, nav: Nav) {
         if self.browser.as_mut().is_some_and(|b| b.navigate(nav)) {
             self.image_changed();
         }
@@ -274,6 +274,10 @@ impl App {
     /// files, pans or zooms that many steps, or is the position for `first` and
     /// `last`; other actions ignore it.
     fn act(&mut self, action: &Action, count: Option<u32>) {
+        // Keys received along with the one that quits.
+        if self.quit {
+            return;
+        }
         if self.gallery.active && self.gallery_act(action, count) {
             return;
         }
@@ -312,9 +316,25 @@ impl App {
             Action::ToggleAntialiasing => self.view.toggle_antialias(),
             Action::Exec(ref exec) => self.exec(exec),
             Action::ToggleBar => self.toggle_bar(),
-            Action::Cancel => self.message = None,
+            Action::Cancel => {
+                self.message = None;
+                if let Some(browser) = &mut self.browser {
+                    browser.order_mut().end_visual(false);
+                }
+            }
+            Action::ToggleMark
+            | Action::MarkNext
+            | Action::UnmarkPrevious
+            | Action::MarkRange
+            | Action::InvertMarks
+            | Action::UnmarkAll
+            | Action::NextMarked
+            | Action::PreviousMarked
+            | Action::VisualSelect => self.mark_act(action, count),
+            Action::Remove => self.remove_from_list(),
+            Action::PrintQuit => self.print_quit(),
             Action::SwitchMode(mode) => self.switch_mode(mode),
-            // Slideshow, marks and the rest do not exist yet.
+            // Slideshow, cut and paste and the rest do not exist yet.
             _ => self.show_message("not implemented yet".into()),
         }
     }

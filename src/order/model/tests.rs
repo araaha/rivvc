@@ -496,3 +496,72 @@ fn timing() {
         m.add(os("IMG_7000b.jpg"));
     });
 }
+
+fn marked(m: &Model) -> String {
+    let ids: Vec<u64> = m
+        .ids()
+        .iter()
+        .copied()
+        .filter(|&i| m.is_marked(i))
+        .collect();
+    text(m, &ids)
+}
+
+#[test]
+fn marks_a_range_and_inverts() {
+    let mut m = model("abcdef");
+    assert!(!m.mark_range(2), "no anchor");
+    m.set_anchor(4);
+    assert!(m.mark_range(2));
+    assert_eq!(marked(&m), "cde");
+    assert!(m.mark_range(0), "from where the last one ended");
+    assert_eq!(marked(&m), "abcde");
+    let before = m.marks_revision();
+    m.invert_marks();
+    assert_eq!((marked(&m).as_str(), m.mark_count()), ("f", 1));
+    assert_ne!(m.marks_revision(), before);
+}
+
+#[test]
+fn finds_marked_entries_by_count() {
+    let mut m = model("abcdef");
+    mark(&mut m, &[1, 3, 5]);
+    assert_eq!(m.marked_beyond(1, true, 1), Some(3));
+    assert_eq!(m.marked_beyond(1, true, 9), Some(5));
+    assert_eq!(m.marked_beyond(5, true, 1), None);
+    assert_eq!(m.marked_beyond(5, false, 2), Some(1));
+    assert_eq!(m.marked_beyond(1, false, 1), None);
+}
+
+#[test]
+fn a_visual_selection_follows_the_cursor_and_can_be_undone() {
+    let mut m = model("abcdef");
+    mark(&mut m, &[0]);
+    m.start_visual(2);
+    assert_eq!(marked(&m), "ac");
+    m.set_cursor(4);
+    assert_eq!(marked(&m), "acde");
+    m.set_cursor(0);
+    assert_eq!(marked(&m), "abc");
+    m.end_visual(false);
+    assert_eq!(marked(&m), "a");
+    assert!(!m.is_visual());
+    m.start_visual(3);
+    m.set_cursor(4);
+    m.end_visual(true);
+    m.set_cursor(5);
+    assert_eq!(marked(&m), "ade");
+}
+
+#[test]
+fn removing_files_drops_their_marks_and_ends_a_selection() {
+    let mut m = model("abcde");
+    m.start_visual(1);
+    m.set_cursor(2);
+    let before = m.marks_revision();
+    m.remove_all([os("c").as_os_str(), os("d").as_os_str()]);
+    assert_eq!(shown(&m), "abe");
+    assert_eq!((marked(&m).as_str(), m.mark_count()), ("b", 1));
+    assert!(!m.is_visual());
+    assert_ne!(m.marks_revision(), before);
+}
