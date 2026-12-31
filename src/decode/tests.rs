@@ -559,3 +559,29 @@ fn lossless_jpeg_is_not_scaled() {
         assert!(img.pixels.iter().all(|&p| p == 0xff80_8080));
     }
 }
+
+/// `cjpeg -grayscale -lossless 1`: 16x8, 50 on the left and 200 on the right.
+#[rustfmt::skip]
+const JPEG_GRAY_LOSSLESS: &[u8] = &[255,216,255,224,0,16,74,70,73,70,0,1,1,0,0,1,0,1,0,0,255,195,0,11,8,0,8,0,16,1,1,17,0,255,196,0,22,0,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,8,7,255,218,0,8,1,1,0,1,0,0,204,64,82,192,0,41,96,0,20,176,0,10,88,0,5,44,0,2,150,0,1,75,0,0,165,128,127,255,217];
+
+#[test]
+fn a_grayscale_lossless_jpeg_decodes() {
+    let (dark, light) = (0xff32_3232, 0xffc8_c8c8);
+    let check = |img: Image, size: (u32, u32), at: &dyn Fn(u32, u32) -> bool| {
+        assert_eq!((img.width, img.height, img.opaque), (size.0, size.1, true));
+        for (i, &p) in img.pixels.iter().enumerate() {
+            let (x, y) = (i as u32 % size.0, i as u32 / size.0);
+            assert_eq!(p, if at(x, y) { light } else { dark }, "at {x},{y}");
+        }
+    };
+    check(decode(JPEG_GRAY_LOSSLESS), (16, 8), &|x, _| x >= 8);
+    // Lossless images cannot be scaled down.
+    let thumb = |data| decode_bytes_thumb(data, 4).unwrap();
+    check(thumb(JPEG_GRAY_LOSSLESS), (16, 8), &|x, _| x >= 8);
+    // EXIF orientation 6: a quarter turn clockwise.
+    let exif =
+        b"\xff\xe1\0\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let turned = [&JPEG_GRAY_LOSSLESS[..2], exif, &JPEG_GRAY_LOSSLESS[2..]].concat();
+    check(decode(&turned), (8, 16), &|_, y| y >= 8);
+    check(thumb(&turned), (8, 16), &|_, y| y >= 8);
+}

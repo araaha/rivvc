@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 use crate::cache::{Cache, Value, levels_bytes};
-use crate::decode::{self, DecodeError, Image};
+use crate::decode::{self, DecodeError, Image, Probe};
 use crate::order::model::{Changed, Model};
 use crate::order::rename::{self, Rename};
 use crate::order::saved;
@@ -29,16 +29,22 @@ const BEHIND: usize = 1;
 const URGENT_THREADS: usize = 2;
 /// Newly decoded images remembered for `take_fresh`.
 const MAX_FRESH: usize = AHEAD + BEHIND + 1;
+/// Memory that decodes running at once may take while they run, apart from the
+/// cache budget, unless one alone needs more or the cache budget is larger.
+const DECODE_BUDGET: usize = 1 << 30;
 
 type ReadFn = dyn Fn(&Path) -> Result<Vec<u8>, DecodeError> + Send + Sync;
-type DimensionsFn = dyn Fn(&[u8]) -> Option<(u32, u32)> + Send + Sync;
+type ProbeFn = dyn Fn(&[u8]) -> Option<Probe> + Send + Sync;
+type OnDemandFn = dyn Fn(&[u8]) -> bool + Send + Sync;
 type DecodeFn = dyn Fn(&[u8]) -> Result<Image, DecodeError> + Send + Sync;
 
 /// How files are loaded, in steps, so that the size is known and room made
 /// before there are any pixels.
 struct Loader {
     read: Box<ReadFn>,
-    dimensions: Box<DimensionsFn>,
+    probe: Box<ProbeFn>,
+    /// Such a file is decoded only once it is waited for, never ahead.
+    on_demand: Box<OnDemandFn>,
     decode: Box<DecodeFn>,
 }
 
@@ -114,7 +120,7 @@ pub fn open(args: &[OsString], adjacent: bool, load: bool) -> Option<Opened> {
     let (paths, start) = unique(paths, start);
     let folder = folder.map(Path::to_path_buf);
     if load {
-        let opened = open_paths(paths, start, decode::decode_file)?;
+        let opened = open_paths(paths, start, open_file)?;
         return Some(Opened {
             folder,
             notice,
@@ -146,17 +152,27 @@ fn unique(paths: Vec<PathBuf>, start: usize) -> (Vec<PathBuf>, usize) {
     (paths, start.unwrap_or(0))
 }
 
+/// The file at the start is one the user has asked to see; those gone on to
+/// because it is broken are not.
+fn open_file(path: &Path, asked: bool) -> Result<Image, DecodeError> {
+    if asked {
+        decode::decode_opened_file(path)
+    } else {
+        decode::decode_file(path)
+    }
+}
+
 fn open_paths(
     paths: Vec<PathBuf>,
     start: usize,
-    decode: impl Fn(&Path) -> Result<Image, DecodeError>,
+    decode: impl Fn(&Path, bool) -> Result<Image, DecodeError>,
 ) -> Option<Opened> {
     let mut bad = vec![false; paths.len()];
     for index in (start..paths.len()).chain(0..start.min(paths.len())) {
         let path = &paths[index];
         // Taken first, so that a later change is not cached as this.
         let stamp = Stamp::of(path).ok();
-        match decode(path) {
+        match decode(path, index == start) {
             Ok(image) => {
                 return Some(Opened {
                     paths,
@@ -168,9 +184,12 @@ fn open_paths(
                     notice: None,
                 });
             }
-            Err(e) => report(path, &e),
+            Err(e) => {
+                report(path, &e);
+                // Not broken: it can still be gone to.
+                bad[index] = !matches!(e, DecodeError::OnDemand(_));
+            }
         }
-        bad[index] = true;
     }
     errln!("rivvc: no image could be decoded");
     None
@@ -202,13 +221,17 @@ struct Query {
     /// The files that may be chosen are those in `lo..end`.
     lo: usize,
     end: usize,
+    /// Chosen because another file turned out to be broken: files decoded on
+    /// demand only are passed over, unless cached. The user has not asked for
+    /// what would have to be rendered.
+    unasked: bool,
 }
 
 impl Query {
-    /// The id of the first good file from `start` on, else of the nearest one
-    /// before it.
-    fn resolve(self, ids: &[u64], bad: &[bool]) -> Option<usize> {
-        let good = |&p: &usize| !bad[ids[p] as usize];
+    /// The id of the first usable file from `start` on, else of the nearest
+    /// one before it.
+    fn resolve(self, ids: &[u64], usable: impl Fn(usize) -> bool) -> Option<usize> {
+        let good = |&p: &usize| usable(ids[p] as usize);
         let end = self.end.min(ids.len());
         let start = self.start.min(end.checked_sub(1)?);
         let lo = self.lo;
@@ -242,12 +265,29 @@ impl Job {
     }
 }
 
+/// The most memory that decoding takes, the image kept included.
+fn peak(probe: Probe) -> usize {
+    let peak = usize::try_from(probe.peak_bytes).unwrap_or(usize::MAX);
+    needed((probe.width, probe.height)).max(peak)
+}
+
 /// A file that has been read and waits to be admitted.
 struct Loaded {
     index: usize,
     data: Vec<u8>,
-    dimensions: Option<(u32, u32)>,
+    probe: Option<Probe>,
+    on_demand: bool,
     stamp: Option<Stamp>,
+}
+
+/// What became of a file that had been read.
+enum Admission {
+    /// It is to be decoded, waits for room in the cache, or is not wanted.
+    Done,
+    /// It waits for working memory.
+    Held,
+    /// It would have to be rendered unasked, so another file is to be chosen.
+    PassedOver(Query),
 }
 
 enum Done {
@@ -336,14 +376,16 @@ impl Shared {
                 let stamp = Stamp::of(&path).ok();
                 let read = guarded(|| {
                     let data = (self.loader.read)(&path)?;
-                    let dimensions = (self.loader.dimensions)(&data);
-                    Ok((data, dimensions))
+                    let probe = (self.loader.probe)(&data);
+                    let on_demand = (self.loader.on_demand)(&data);
+                    Ok((data, probe, on_demand))
                 });
                 self.send(match read {
-                    Ok((data, dimensions)) => Done::Read(Loaded {
+                    Ok((data, probe, on_demand)) => Done::Read(Loaded {
                         index,
                         data,
-                        dimensions,
+                        probe,
+                        on_demand,
                         stamp,
                     }),
                     Err(e) => Done::Decoded {
@@ -401,6 +443,10 @@ pub struct Browser {
     /// The current image and those worth preloading, most valuable first.
     plan: Vec<usize>,
     cache: Cache,
+    /// The peak of each admitted decode, which together stay within
+    /// `decode_budget`.
+    in_flight: HashMap<usize, usize>,
+    decode_budget: usize,
     /// Bytes each image needs, as far as its size has been seen, with those of
     /// the file if that has been read.
     sizes: HashMap<usize, usize>,
@@ -410,6 +456,8 @@ pub struct Browser {
     shrinking: HashSet<usize>,
     /// Those of `decoding` whose size is not known yet.
     reading: HashSet<usize>,
+    /// Files found to be decoded on demand only, so not read ahead again.
+    on_demand: HashSet<usize>,
     /// Those read but not admitted yet.
     read: Vec<Loaded>,
     shared: Arc<Shared>,
@@ -424,8 +472,10 @@ impl Browser {
         let limit = (cores / 4).clamp(1, 4);
         let loader = Loader {
             read: Box::new(decode::read_file),
-            dimensions: Box::new(decode::dimensions),
-            decode: Box::new(decode::decode_bytes),
+            probe: Box::new(decode::probe),
+            on_demand: Box::new(decode::is_svg),
+            // Which renders SVG: `admit` lets only a file waited for through.
+            decode: Box::new(decode::decode_opened_bytes),
         };
         Self::build(opened, loader, memory_limit, limit)
     }
@@ -480,10 +530,13 @@ impl Browser {
             drawn: false,
             plan: Vec::new(),
             cache,
+            in_flight: HashMap::new(),
+            decode_budget: budget.max(DECODE_BUDGET),
             sizes,
             decoding: HashSet::new(),
             shrinking: HashSet::new(),
             reading: HashSet::new(),
+            on_demand: HashSet::new(),
             read: Vec::new(),
             shared: Arc::new(Shared {
                 state: Mutex::default(),
@@ -683,6 +736,9 @@ impl Browser {
     /// shown is among them, moves to the next one, or else the previous one;
     /// with none left it stays. In the gallery only the list changes. Returns
     /// true if the image to show changed at once.
+    ///
+    /// The user is deleting these, so the neighbour moved to counts as asked
+    /// for, and is rendered even if it is one decoded on demand only.
     pub fn remove(&mut self, gone: &[usize]) -> bool {
         let was = self.position_of(self.current);
         let wanted: HashSet<u64> = gone.iter().map(|&i| i as u64).collect();
@@ -708,7 +764,12 @@ impl Browser {
             return false;
         }
         match self.pending {
-            Some((target, query)) if !self.listed(target) => return self.request(query),
+            Some((target, query)) if !self.listed(target) => {
+                return self.request(Query {
+                    unasked: false,
+                    ..query
+                });
+            }
             Some(_) => return false,
             None => {}
         }
@@ -719,6 +780,7 @@ impl Browser {
         let ids = self.order.ids();
         self.forward = ids.iter().skip(self.gap).any(|&i| !self.bad[i as usize]);
         self.request(Query {
+            unasked: false,
             start: self.gap.min(ids.len().saturating_sub(1)),
             forward: true,
             lo: 0,
@@ -756,6 +818,7 @@ impl Browser {
         let target = self.pending.map_or(self.current, |(target, _)| target);
         let base = self.position_of(target).min(last);
         let at = |start: usize, forward| Query {
+            unasked: false,
             start,
             forward,
             lo: 0,
@@ -790,6 +853,7 @@ impl Browser {
             forward,
             lo: if forward { limit + 1 } else { 0 },
             end: if forward { end } else { limit },
+            unasked: false,
         })
     }
 
@@ -798,9 +862,14 @@ impl Browser {
         if !self.listed(self.current) {
             (query.lo, query.end) = (0, self.order.len());
         }
+        let usable = |i| {
+            let passed =
+                query.unasked && self.on_demand.contains(&i) && self.cache.get(i).is_none();
+            !self.bad[i] && !passed
+        };
         // The current one need not have been decoded yet.
         let target = query
-            .resolve(self.order.ids(), &self.bad)
+            .resolve(self.order.ids(), usable)
             .filter(|&t| t != self.current || !self.has_image());
         let Some(target) = target else {
             // Stay. Preloading stopped when the navigation started.
@@ -836,8 +905,7 @@ impl Browser {
             self.start_threads();
         }
         // It may have been read already.
-        self.admit_read();
-        false
+        self.admit_read()
     }
 
     /// Switches to a cached image.
@@ -891,7 +959,7 @@ impl Browser {
                 } => self.shrunk(index, &image, levels),
             }
         }
-        self.admit_read();
+        changed |= self.admit_read();
         // Room may have appeared for what was left out, and there may be
         // levels to make.
         if any {
@@ -902,7 +970,8 @@ impl Browser {
 
     /// Admits what has been read, most valuable first. A preload waits while a
     /// more valuable one is still being read, so that it cannot take its room.
-    fn admit_read(&mut self) {
+    /// Returns true if the image to show changed.
+    fn admit_read(&mut self) -> bool {
         let plan = &self.plan;
         let rank = |index| plan.iter().position(|&i| i == index);
         let unread = plan.iter().position(|i| self.reading.contains(i));
@@ -913,45 +982,84 @@ impl Browser {
             .partition(|r| pending || rank(r.index).is_none_or(|at| at < unread));
         now.sort_by_key(|r| rank(r.index));
         self.read = later;
-        for read in now {
-            self.admit(read);
+        let mut now = now.into_iter();
+        let mut instead = None;
+        for read in now.by_ref() {
+            match self.admit(read) {
+                Admission::Done => {}
+                // Less valuable preloads may not take the room of this one.
+                Admission::Held if !pending => break,
+                Admission::Held => {}
+                Admission::PassedOver(query) => instead = Some(query),
+            }
         }
+        self.read.extend(now);
+        instead.is_some_and(|query| self.request(query))
     }
 
     /// Lets a file that has been read be decoded, if it is waited for, or is
     /// still worth preloading and there is room. The one waited for is held
-    /// back while it would go over the budget on top of other work.
-    fn admit(&mut self, read: Loaded) {
+    /// back while it would go over the budget on top of other work, and any
+    /// while other decodes leave it too little working memory.
+    fn admit(&mut self, read: Loaded) -> Admission {
         let Loaded {
             index,
             data,
-            dimensions,
+            probe,
+            on_demand,
             stamp,
         } = read;
-        // Without a size the decoder fails before allocating any pixels. The
-        // file stays in memory until it has been decoded.
-        let bytes = dimensions.map_or(0, needed).saturating_add(data.len());
+        let waiting = self.pending.filter(|&(target, _)| target == index);
+        let waited = waiting.is_some();
+        if on_demand {
+            self.on_demand.insert(index);
+            let instead = waiting.map(|(_, query)| query).filter(|q| q.unasked);
+            if !waited || instead.is_some() {
+                self.decoding.remove(&index);
+                return instead.map_or(Admission::Done, Admission::PassedOver);
+            }
+        }
+        // Without a size the decoder fails before allocating any pixels, or
+        // the format is not probed and only the file counts until it has been
+        // decoded. The file stays in memory until then.
+        let size = probe.map_or(0, |p| needed((p.width, p.height)));
+        let bytes = size.saturating_add(data.len());
+        let peak = probe.map_or(0, peak).max(size).saturating_add(data.len());
         self.sizes.insert(index, bytes);
-        let waited = self.pending.is_some_and(|(target, _)| target == index);
         let wanted = waited || (self.pending.is_none() && self.plan.contains(&index));
+        // One decode may always run, however large.
+        let taken: usize = self.in_flight.values().sum();
+        let held = !self.in_flight.is_empty() && taken.saturating_add(peak) > self.decode_budget;
         let value = Value {
             pinned: self.current,
             wanted: self.pending.map(|(target, _)| target),
             plan: &self.plan,
         };
+        if wanted && held {
+            self.read.push(Loaded {
+                index,
+                data,
+                probe,
+                on_demand,
+                stamp,
+            });
+            return Admission::Held;
+        }
         if !wanted || !self.cache.reserve(index, bytes, value) {
             if waited {
                 self.read.push(Loaded {
                     index,
                     data,
-                    dimensions,
+                    probe,
+                    on_demand,
                     stamp,
                 });
             } else {
                 self.decoding.remove(&index);
             }
-            return;
+            return Admission::Done;
         }
+        self.in_flight.insert(index, peak);
         let job = Job::Decode { index, data };
         let mut state = self.shared.lock();
         if waited {
@@ -961,6 +1069,7 @@ impl Browser {
         }
         drop(state);
         self.start_threads();
+        Admission::Done
     }
 
     /// Whether a decode of `index` has room set aside.
@@ -995,12 +1104,15 @@ impl Browser {
     fn decoded(&mut self, index: usize, result: Result<Arc<Image>, DecodeError>) -> bool {
         self.decoding.remove(&index);
         self.reading.remove(&index);
+        self.in_flight.remove(&index);
         self.cache.release(index);
         let waited = self.pending.filter(|&(target, _)| target == index);
         match result {
             Ok(image) => {
                 let bytes = needed((image.width, image.height));
-                self.sizes.entry(index).or_insert(bytes);
+                // More than was known if the size was not probed.
+                let size = self.sizes.entry(index).or_insert(bytes);
+                *size = (*size).max(bytes);
                 let value = Value {
                     pinned: self.current,
                     wanted: self.pending.map(|(target, _)| target),
@@ -1020,7 +1132,12 @@ impl Browser {
             Err(e) => {
                 report(&self.paths[index], &e);
                 self.bad[index] = true;
-                waited.is_some_and(|(_, query)| self.request(query))
+                waited.is_some_and(|(_, query)| {
+                    self.request(Query {
+                        unasked: true,
+                        ..query
+                    })
+                })
             }
         }
     }
@@ -1063,6 +1180,7 @@ impl Browser {
                 }
                 Job::Decode { .. } => {
                     self.decoding.remove(&index);
+                    self.in_flight.remove(&index);
                     self.cache.release(index);
                 }
                 Job::Shrink { .. } => {
@@ -1106,7 +1224,7 @@ impl Browser {
                     self.shrinking.insert(index);
                     queue.push_back(Job::Shrink { index, image });
                 }
-            } else {
+            } else if !self.on_demand.contains(&index) {
                 // A file never seen is read to learn its size.
                 if let Some(&bytes) = self.sizes.get(&index) {
                     let total = wanted_bytes.saturating_add(bytes);

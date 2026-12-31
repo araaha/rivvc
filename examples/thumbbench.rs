@@ -52,15 +52,17 @@ fn main() {
     let page = PAGE.min(total);
     let mut visible = HashSet::new();
     let mut first_page = None;
-    let (mut delivered, mut failed) = (0, 0);
+    let (mut delivered, mut failed, mut on_demand) = (0, 0, 0);
     loop {
         let idle = scheduler.is_idle();
         let batch = scheduler.take();
         delivered += batch.ready.len();
         failed += batch.failed.len();
+        on_demand += batch.on_demand.len();
         let ids = batch.ready.iter().map(|r| r.0);
         visible.extend(
             ids.chain(batch.failed.iter().map(|f| f.0))
+                .chain(batch.on_demand.iter().copied())
                 .filter(|&id| id < page as u64),
         );
         if first_page.is_none() && visible.len() == page {
@@ -80,7 +82,7 @@ fn main() {
     let all = start.elapsed();
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     println!(
-        "{}: first {page} in {:.1} ms, all {total} in {:.1} ms; {delivered} delivered, {failed} failed, {} MB in memory",
+        "{}: first {page} in {:.1} ms, all {total} in {:.1} ms; {delivered} delivered, {failed} failed, {on_demand} not rendered, {} MB in memory",
         if cached { "cached" } else { "cold" },
         ms(first_page.unwrap_or(all)),
         ms(all),

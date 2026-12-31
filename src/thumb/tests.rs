@@ -448,6 +448,7 @@ fn drain(s: &Scheduler) -> Batch {
         let batch = s.take();
         all.ready.extend(batch.ready);
         all.failed.extend(batch.failed);
+        all.on_demand.extend(batch.on_demand);
         if idle {
             return all;
         }
@@ -735,4 +736,164 @@ fn a_removed_cache_is_recreated() {
         assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
     });
     assert!(cache.get(&key(3)).is_some());
+}
+
+#[test]
+fn svg_gets_a_placeholder_and_is_neither_rendered_nor_stored() {
+    let tmp = Temp::new();
+    let mut items = folder(&tmp, 1);
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/>";
+    let path = tmp.join("a.svg");
+    fs::write(&path, svg).unwrap();
+    items.push(Item { id: 1, path });
+    let cache = tmp.join("cache");
+    let s = scheduler(Some(cache.clone()), 64, Background::Folder);
+    s.set_items(items.clone());
+    s.set_view(view(0..2, 0, Direction::Forward));
+    let batch = drain(&s);
+    assert_eq!(ids(&batch), [0]);
+    assert_eq!(batch.on_demand, [1]);
+    assert!(batch.failed.is_empty());
+    assert!(s.is_on_demand(1) && !s.is_failed(1) && !s.is_on_demand(0));
+    assert!(s.get(1).is_none());
+    // Not tried again, and still known after reordering and renaming.
+    let renamed = tmp.join("b.svg");
+    fs::rename(&items[1].path, &renamed).unwrap();
+    items[1].path = renamed;
+    items.reverse();
+    s.set_items(items.clone());
+    assert!(s.is_on_demand(1));
+    s.set_view(view(0..2, 1, Direction::Backward));
+    assert!(drain(&s).on_demand.is_empty());
+    // Opened and handed in by the viewer, it gets a thumbnail.
+    let stamp = Stamp::of(&items[0].path).unwrap();
+    let other = scheduler(None, 64, Background::Folder);
+    other.set_items(items.clone());
+    other.set_view(view(0..2, 0, Direction::Forward));
+    drain(&other);
+    other.offer(1, Arc::new(image(8, 8, 0xff30_80d0)), stamp);
+    assert_eq!(ids(&drain(&other)), [1]);
+    assert!(!other.is_on_demand(1));
+    drop(s);
+    let disk = DiskCache::open(&cache, 64).unwrap();
+    assert!(!disk.contains(&stamp));
+    drop(disk);
+    // Changed into something else, it is loaded.
+    let s = scheduler(None, 64, Background::Folder);
+    s.set_items(items.clone());
+    s.set_view(view(0..2, 0, Direction::Forward));
+    drain(&s);
+    fs::copy(&items[1].path, &items[0].path).unwrap();
+    s.invalidate(1);
+    assert!(!s.is_on_demand(1));
+    assert_eq!(ids(&drain(&s)), [1]);
+}
+
+#[allow(dead_code, clippy::duplicate_mod)]
+#[path = "../decode/tests/system_fixtures.rs"]
+mod fixtures;
+
+/// Many AVIF, JPEG XL and SVG files, some broken: the workers start no threads
+/// of the libraries' own, the budget holds, SVG files get placeholders and are
+/// not stored. Runs itself in a new process, to count only its own threads.
+#[test]
+fn many_modern_and_svg_files_stay_within_bounds() {
+    const NAME: &str = "thumb::tests::many_modern_and_svg_files_stay_within_bounds";
+    const CHILD: &str = "RIVVC_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--quiet", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let kinds: [(&str, &[u8]); 6] = [
+        ("avif", fixtures::AVIF_QUAD),
+        ("jxl", fixtures::JXL_QUAD),
+        ("svg", fixtures::SVG_QUAD),
+        ("avif", &fixtures::AVIF_QUAD[..60]),
+        ("jxl", b"\xff\x0a garbage"),
+        ("svgz", fixtures::SVGZ_QUAD),
+    ];
+    for data in [fixtures::AVIF_QUAD, fixtures::JXL_QUAD] {
+        if matches!(
+            crate::decode::decode_bytes(data),
+            Err(crate::decode::DecodeError::Unavailable(..))
+        ) {
+            eprintln!("skipped: a decoder library is missing");
+            return;
+        }
+    }
+    let tmp = Temp::new();
+    const COUNT: usize = 600;
+    let items: Vec<Item> = (0..COUNT)
+        .map(|i| {
+            let (ext, data) = kinds[i % kinds.len()];
+            let path = tmp.join(&format!("{i}.{ext}"));
+            fs::write(&path, data).unwrap();
+            Item { id: i as u64, path }
+        })
+        .collect();
+    // Threads that are not exiting (PF_EXITING = 4).
+    let threads = || {
+        let tasks = fs::read_dir("/proc/self/task").unwrap();
+        tasks
+            .filter(|task| {
+                let stat = task.as_ref().unwrap().path().join("stat");
+                fs::read_to_string(stat).is_ok_and(|stat| {
+                    let fields = stat.rsplit_once(')').unwrap().1;
+                    let flags = fields.split_whitespace().nth(6).unwrap();
+                    flags.parse::<u64>().unwrap() & 4 == 0
+                })
+            })
+            .count()
+    };
+    let cache = tmp.join("cache");
+    let s = scheduler(Some(cache.clone()), 1, Background::Folder);
+    let started = threads();
+    s.set_items(items.clone());
+    let (mut ready, mut failed, mut on_demand) = (Vec::new(), Vec::new(), Vec::new());
+    let mut most = 0;
+    for page in 0..COUNT / 30 {
+        let at = page * 30;
+        s.set_view(view(at..at + 30, at, Direction::Forward));
+        let start = Instant::now();
+        loop {
+            most = most.max(threads());
+            let idle = s.is_idle();
+            let batch = s.take();
+            ready.extend(batch.ready.into_iter().map(|r| r.0));
+            failed.extend(batch.failed.into_iter().map(|f| f.0));
+            on_demand.extend(batch.on_demand);
+            // 1 MB, which what is on screen may not be pushed out of.
+            assert!(s.memory_used() <= 1 << 20, "{}", s.memory_used());
+            if idle {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "stuck");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+    assert!(most <= started, "{most} threads, {started} at the start");
+    for list in [&mut ready, &mut failed, &mut on_demand] {
+        list.sort_unstable();
+        list.dedup();
+    }
+    let of = |kinds: [usize; 2]| -> Vec<u64> {
+        (0..COUNT as u64)
+            .filter(|&i| kinds.contains(&(i as usize % 6)))
+            .collect()
+    };
+    assert_eq!(ready, of([0, 1]));
+    assert_eq!(failed, of([3, 4]));
+    assert_eq!(on_demand, of([2, 5]));
+    drop(s);
+    let disk = DiskCache::open(&cache, 64).unwrap();
+    for item in &items {
+        let kind = item.id as usize % 6;
+        let stored = disk.contains(&Stamp::of(&item.path).unwrap());
+        assert_eq!(stored, kind < 2, "{}", item.path.display());
+    }
 }

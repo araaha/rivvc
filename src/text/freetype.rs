@@ -195,6 +195,8 @@ impl Api {
 
 /// A rendered glyph. Lengths without a unit are pixels.
 pub(super) struct Glyph {
+    /// Which face rendered it: 0 for the chosen font, else a fallback.
+    pub face: u8,
     pub index: u32,
     /// From the pen position to the left column.
     pub left: i32,
@@ -290,6 +292,12 @@ impl Face {
         })
     }
 
+    /// Whether the font has a glyph for `c`.
+    pub fn has(&self, c: char) -> bool {
+        // SAFETY: the face is live and any code point is allowed.
+        unsafe { (self.api.get_char_index)(self.face.as_ptr(), u32::from(c).into()) != 0 }
+    }
+
     /// Renders `c` at the current size. A character the font lacks gives its
     /// "missing glyph".
     pub fn render(&mut self, c: char) -> Option<Glyph> {
@@ -305,6 +313,7 @@ impl Face {
         // SAFETY: the bitmap describes the slot's buffer until the next load.
         let (width, height, coverage) = unsafe { coverage(&slot.bitmap) };
         Some(Glyph {
+            face: 0,
             index,
             left: slot.bitmap_left,
             top: slot.bitmap_top,

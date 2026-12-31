@@ -26,3 +26,4 @@ pub mod text;
 pub mod thumb;
 pub mod toml;
 pub mod view;
+pub mod watch;

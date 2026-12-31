@@ -6,7 +6,7 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rivvc::decode::{Format, Image, decode_bytes, decode_file, sniff};
+use rivvc::decode::{Format, Image, decode_opened_bytes, decode_opened_file, sniff};
 use rivvc::render::{CpuRenderer, Renderer, render_fit, shrink_levels, warm_up};
 use rivvc::view::View;
 
@@ -244,24 +244,32 @@ fn main() {
         let list = Path::new(&list);
         let text = std::fs::read_to_string(list).expect("cannot read list");
         let lines: Vec<&str> = text.lines().collect();
-        let mut times: [Vec<f64>; 4] = Default::default();
+        let mut times: [Vec<f64>; 7] = Default::default();
         let mut failed = 0;
         for path in lines.iter().step_by((lines.len() / SAMPLE).max(1)) {
             let path = Path::new(path);
             // The first decode warms the page cache; time the second.
-            if let Err(e) = decode_file(path) {
+            if let Err(e) = decode_opened_file(path) {
                 eprintln!("{}: {e}", path.display());
                 failed += 1;
                 continue;
             }
             let data = std::fs::read(path).expect("cannot read image");
             let format = sniff(&data).expect("decoded before");
-            times[format as usize].push(time(|| decode_bytes(&data)));
+            times[format as usize].push(time(|| decode_opened_bytes(&data)));
         }
         println!("-- decode, {} ({failed} failed)", list.display());
-        for (format, t) in [Format::Png, Format::Jpeg, Format::Gif, Format::Webp]
-            .into_iter()
-            .zip(times)
+        for (format, t) in [
+            Format::Png,
+            Format::Jpeg,
+            Format::Gif,
+            Format::Webp,
+            Format::Svg,
+            Format::Avif,
+            Format::Jxl,
+        ]
+        .into_iter()
+        .zip(times)
         {
             report(&format!("decode {format}"), t);
         }
