@@ -25,6 +25,8 @@ struct Entry {
     name: OsString,
     marked: bool,
     cut: bool,
+    /// It was marked when it was cut.
+    was_marked: bool,
 }
 
 /// A selection in progress, from `anchor` to the cursor.
@@ -124,7 +126,7 @@ impl Model {
         self.entry(id).is_some_and(|e| e.marked)
     }
 
-    /// Marked entries, including cut ones.
+    /// Marked entries. Cut ones never are.
     pub fn mark_count(&self) -> usize {
         self.marks
     }
@@ -267,8 +269,13 @@ impl Model {
         Some(pos..pos + 1)
     }
 
-    /// Clears all marks, those of cut entries too.
+    /// Clears all marks. Entries that are cut stay so when put back.
     pub fn clear_marks(&mut self) -> Changed {
+        for &id in &self.cut {
+            if let Some(entry) = &mut self.entries[id as usize] {
+                entry.was_marked = false;
+            }
+        }
         if self.marks == 0 {
             return None;
         }
@@ -316,6 +323,16 @@ impl Model {
         self.shift(|_, end| end)
     }
 
+    /// Goes back to the natural order of the names, as one undo step.
+    pub fn sort(&mut self) -> Changed {
+        if !self.cut.is_empty() {
+            return None;
+        }
+        let mut new = self.full.clone();
+        new.sort_by(|&a, &b| self.compare(a, b));
+        self.reorder(new)
+    }
+
     /// `to` maps the block's position among the other entries, and their
     /// number, to the destination.
     fn shift(&mut self, to: impl FnOnce(usize, usize) -> usize) -> Changed {
@@ -341,7 +358,8 @@ impl Model {
     }
 
     /// Cuts the marked entries, or the one under the cursor if none is marked.
-    /// A further cut appends to the pending one.
+    /// A further cut appends to the pending one. What is cut is not marked any
+    /// more, so that marks are always on entries that are shown.
     pub fn cut(&mut self) -> Changed {
         let cursor_id = self.cursor_id?;
         let mut taken: Vec<u64> = self.ids().to_vec();
@@ -353,8 +371,12 @@ impl Model {
             for &id in &taken {
                 if let Some(entry) = &mut model.entries[id as usize] {
                     entry.cut = true;
+                    entry.was_marked = std::mem::take(&mut entry.marked);
                 }
             }
+            model.marks_revision += u64::from(model.marks > 0);
+            // It took all of them.
+            model.marks = 0;
             model.cut.extend_from_slice(&taken);
             Vec::new()
         })
@@ -375,13 +397,13 @@ impl Model {
         let at = self.cursor().map_or(0, |c| c + after);
         self.edit(|model| {
             let new = splice(model.view.clone(), &model.cut, at);
-            model.uncut();
+            model.uncut(false);
             model.reorder_silently(new);
             Vec::new()
         })
     }
 
-    /// Puts the cut entries back where they were. Call this too when leaving
+    /// Puts the cut entries back where they were, marked as before. Call this too when leaving
     /// the gallery without pasting.
     pub fn cancel_cut(&mut self) -> Changed {
         if self.cut.is_empty() {
@@ -389,15 +411,20 @@ impl Model {
         }
         self.edit(|model| {
             model.cursor_id = model.cursor_id.or(model.cut.first().copied());
-            model.uncut();
+            model.uncut(true);
             Vec::new()
         })
     }
 
-    fn uncut(&mut self) {
+    fn uncut(&mut self, mark: bool) {
         for id in std::mem::take(&mut self.cut) {
             if let Some(entry) = &mut self.entries[id as usize] {
                 entry.cut = false;
+                if std::mem::take(&mut entry.was_marked) && mark {
+                    entry.marked = true;
+                    self.marks += 1;
+                    self.marks_revision += 1;
+                }
             }
         }
         self.view.clear();
@@ -582,6 +609,7 @@ impl Model {
             name,
             marked: false,
             cut: false,
+            was_marked: false,
         }));
         id
     }

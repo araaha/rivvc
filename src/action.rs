@@ -5,7 +5,7 @@
 //!
 //! | Argument | Actions |
 //! |---|---|
-//! | none | `next`, `previous`, `first`, `last`, `zoom-in`, `zoom-out`, `actual-size`, `center`, `rotate-left`, `rotate-right`, `flip-horizontal`, `flip-vertical`, `toggle-antialiasing`, `toggle-checkerboard`, `toggle-fullscreen`, `toggle-animation`, `frame-next`, `frame-previous`, `slideshow`, `alternate`, `reload`, `remove`, `quit`, `print-quit`, `cancel`, `toggle-bar`, `page-up`, `page-down`, `thumb-larger`, `thumb-smaller`, `toggle-mark`, `mark-next`, `unmark-previous`, `mark-range`, `invert-marks`, `unmark-all`, `next-marked`, `previous-marked`, `visual-select`, `cut`, `paste-after`, `paste-before`, `move-to-position`, `move-to-start`, `move-to-end`, `undo`, `redo`, `write-order` |
+//! | none | `next`, `previous`, `first`, `last`, `zoom-in`, `zoom-out`, `actual-size`, `center`, `rotate-left`, `rotate-right`, `flip-horizontal`, `flip-vertical`, `toggle-antialiasing`, `toggle-checkerboard`, `toggle-fullscreen`, `toggle-animation`, `frame-next`, `frame-previous`, `slideshow`, `alternate`, `reload`, `remove`, `quit`, `print-quit`, `cancel`, `toggle-bar`, `page-up`, `page-down`, `thumb-larger`, `thumb-smaller`, `toggle-mark`, `mark-next`, `unmark-previous`, `mark-range`, `invert-marks`, `unmark-all`, `next-marked`, `previous-marked`, `visual-select`, `cut`, `paste-after`, `paste-before`, `move-to-position`, `move-to-start`, `move-to-end`, `undo`, `redo`, `sort`, `write-order` |
 //! | integer | `skip` |
 //! | `left`, `down`, `up`, `right` | `pan`, `page-pan`, `move`, `nudge` |
 //! | `optimal`, `fit`, `fill`, `width`, `height` | `scale` |
@@ -130,6 +130,7 @@ pub enum Action {
     MoveToEnd,
     Undo,
     Redo,
+    Sort,
     WriteOrder,
     Exec(Exec),
 }
@@ -147,6 +148,9 @@ impl Action {
                     | Self::Move(_)
                     | Self::PageUp
                     | Self::PageDown
+                    | Self::Nudge(_)
+                    | Self::Undo
+                    | Self::Redo
             )
     }
 
@@ -233,6 +237,7 @@ impl Action {
             "move-to-end" => Self::MoveToEnd,
             "undo" => Self::Undo,
             "redo" => Self::Redo,
+            "sort" => Self::Sort,
             "write-order" => Self::WriteOrder,
             _ => return Err(ActionError::Unknown(name.into())),
         };

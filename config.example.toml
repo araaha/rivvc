@@ -99,10 +99,15 @@ background = "folder"
 # it. remove takes the marked files, or the current one, off the list, never off
 # the disk. print-quit writes their paths to stdout and quits.
 #
+# Order, in the gallery only: these move the marked files, or the current one.
+# nudge left, right, up and down (a count goes further), move-to-position (the
+# count is the position), move-to-start, move-to-end, cut, paste-after and
+# paste-before (cancel puts back what is cut), sort (back to natural order), undo
+# and redo. The order of a folder is saved, never in the folder itself.
+# write-order renames the images to 001.jpg, 002.png and so on, after asking.
+#
 # Not implemented yet (they do nothing): slideshow, reload, alternate,
-# toggle-checkerboard, toggle-animation, frame-next, frame-previous, nudge, cut,
-# paste-after, paste-before, move-to-position, move-to-start, move-to-end,
-# undo, redo, write-order.
+# toggle-checkerboard, toggle-animation, frame-next, frame-previous.
 [keys]
 # Milliseconds an ambiguous sequence waits for its next key.
 timeout = 1000
@@ -222,6 +227,7 @@ timeout = 1000
 "gm" = "move-to-position"
 "gH" = "move-to-start"
 "gL" = "move-to-end"
+"gs" = "sort"
 "u" = "undo"
 "<C-r>" = "redo"
 "W" = "write-order"

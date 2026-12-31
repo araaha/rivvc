@@ -414,7 +414,7 @@ impl App {
     }
 
     /// The grid as it would be drawn now.
-    fn grid(&mut self) -> Option<Layout> {
+    pub(super) fn grid(&mut self) -> Option<Layout> {
         let size = self.target().ok()??;
         let ratio = f64::from(self.scale()) / 120.0;
         let bar = self.gallery_bar(size.buffer.1, ratio);
@@ -423,7 +423,7 @@ impl App {
     }
 
     fn gallery_bar(&mut self, height: u32, ratio: f64) -> u32 {
-        if self.config.bar.visible {
+        if self.bar_visible() {
             self.bar_height(height, ratio)
         } else {
             0

@@ -10,8 +10,10 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 
 use super::journal::{fnv1a, take, take_array};
 use crate::files::natural_cmp;
@@ -120,6 +122,133 @@ pub fn load(state_dir: &Path, folder: &Path, current: &[Entry]) -> Option<Vec<us
     (!order.iter().copied().eq(0..current.len())).then_some(order)
 }
 
+/// Puts `paths`, the files of `folder` in natural order, in the saved order, if
+/// there is one. Only then are the files looked at.
+pub fn arrange(state_dir: &Path, folder: &Path, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let Ok((_, file)) = locate(state_dir, folder) else {
+        return paths;
+    };
+    if !file.exists() {
+        return paths;
+    }
+    let entry = |path: &PathBuf| {
+        // A file that has just gone still has its place.
+        entry(path).unwrap_or_else(|_| Entry {
+            ino: 0,
+            size: 0,
+            mtime_ns: 0,
+            name: path.file_name().unwrap_or_default().to_owned(),
+        })
+    };
+    let entries: Vec<Entry> = paths.iter().map(entry).collect();
+    let Some(order) = load(state_dir, folder, &entries) else {
+        return paths;
+    };
+    let mut paths: Vec<Option<PathBuf>> = paths.into_iter().map(Some).collect();
+    let taken = order.into_iter().filter_map(|i| paths[i].take());
+    taken.collect()
+}
+
+fn entry(path: &Path) -> io::Result<Entry> {
+    let m = path.symlink_metadata()?;
+    Ok(Entry {
+        ino: m.ino(),
+        size: m.size(),
+        mtime_ns: (m.mtime().saturating_mul(1_000_000_000)).saturating_add(m.mtime_nsec()),
+        name: path.file_name().unwrap_or_default().to_owned(),
+    })
+}
+
+struct Job {
+    folder: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+/// What `Saver` has to do next, and whether it is to end.
+#[derive(Default)]
+struct Queue {
+    job: Option<Job>,
+    quit: bool,
+}
+
+/// Saves orders on a thread of its own. Of those that wait only the latest is
+/// saved, and that is done before this is dropped.
+pub struct Saver {
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Saver {
+    /// `failed` is called on that thread.
+    pub fn new(
+        state_dir: PathBuf,
+        failed: impl Fn(io::Error) + Send + 'static,
+    ) -> io::Result<Self> {
+        let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let shared = queue.clone();
+        let thread = thread::Builder::new()
+            .name("rivvc-order".into())
+            .spawn(move || {
+                let (queue, work) = &*shared;
+                loop {
+                    let idle = |q: &mut Queue| q.job.is_none() && !q.quit;
+                    let waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                    let job = work
+                        .wait_while(waiting, idle)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .job
+                        .take();
+                    let Some(Job { folder, files }) = job else {
+                        return;
+                    };
+                    if let Err(e) = save_files(&state_dir, &folder, &files) {
+                        failed(e);
+                    }
+                }
+            })?;
+        Ok(Self {
+            queue,
+            thread: Some(thread),
+        })
+    }
+
+    /// `files` are those of `folder` in their order.
+    pub fn save(&self, folder: PathBuf, files: Vec<PathBuf>) {
+        self.lock().job = Some(Job { folder, files });
+        self.queue.1.notify_one();
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        self.lock().quit = true;
+        self.queue.1.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn save_files(state_dir: &Path, folder: &Path, files: &[PathBuf]) -> io::Result<()> {
+    let mut entries = Vec::with_capacity(files.len());
+    for file in files {
+        match entry(file) {
+            Ok(entry) => entries.push(entry),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if entries.is_empty() && !files.is_empty() {
+        // The drive is gone, rather than every file.
+        return Err(io::Error::other("the files cannot be found"));
+    }
+    save(state_dir, folder, &entries)
+}
+
 /// The folder and entries in `file`; `None` if it is damaged.
 fn read(file: &Path) -> io::Result<Option<(PathBuf, Vec<Entry>)>> {
     let mut bytes = Vec::new();
@@ -218,6 +347,38 @@ fn reconcile(saved: &[Entry], current: &[Entry]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_open_in_the_order_last_saved() {
+        let base = std::env::temp_dir().join(format!("rivvc-saver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (state, folder) = (base.join("state"), base.join("folder"));
+        fs::create_dir_all(&folder).unwrap();
+        let paths = |names: &str| -> Vec<PathBuf> {
+            names.chars().map(|c| folder.join(c.to_string())).collect()
+        };
+        for path in paths("abcd") {
+            fs::write(path, "").unwrap();
+        }
+        assert_eq!(arrange(&state, &folder, paths("abcd")), paths("abcd"));
+        let saver = Saver::new(state.clone(), |e| panic!("{e}")).unwrap();
+        for order in ["bacd", "cabd", "dcab"] {
+            saver.save(folder.clone(), paths(order));
+        }
+        drop(saver);
+        assert_eq!(arrange(&state, &folder, paths("abcd")), paths("dcab"));
+        // Renamed, gone and new files.
+        fs::rename(folder.join("c"), folder.join("x")).unwrap();
+        fs::remove_file(folder.join("a")).unwrap();
+        fs::write(folder.join("e"), "").unwrap();
+        assert_eq!(arrange(&state, &folder, paths("bdex")), paths("dxbe"));
+        // Nothing is saved for a folder that has gone.
+        assert!(save_files(&state, &folder, &paths("qr")).is_err());
+        assert_eq!(arrange(&state, &folder, paths("bdex")), paths("dxbe"));
+        save_files(&state, &folder, &paths("bdex")).unwrap();
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     fn entry(ino: u64, name: &[u8]) -> Entry {
         Entry {

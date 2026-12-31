@@ -7,6 +7,8 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::order;
+
 /// A directory could not be listed.
 #[derive(Debug)]
 pub struct CollectError {
@@ -37,12 +39,22 @@ impl std::error::Error for CollectError {
 /// be read are returned besides the files, which include what was listed of
 /// them before the failure.
 pub fn collect(args: &[OsString]) -> (Vec<PathBuf>, Vec<CollectError>) {
+    let recover = &mut |_: &Path| {};
+    collect_recovering(args, recover)
+}
+
+/// As `collect`. `recover` is called for a folder an interrupted rename has
+/// left traces in, which is then listed again.
+pub fn collect_recovering(
+    args: &[OsString],
+    recover: &mut dyn FnMut(&Path),
+) -> (Vec<PathBuf>, Vec<CollectError>) {
     let mut out = Vec::new();
     let mut errors = Vec::new();
     for arg in args {
         let path = Path::new(arg);
         if path.is_dir() {
-            if let Err(source) = list_dir(path, &mut out) {
+            if let Err(source) = list_recovering(path, &mut out, recover) {
                 errors.push(CollectError {
                     path: path.to_path_buf(),
                     source,
@@ -57,11 +69,13 @@ pub fn collect(args: &[OsString]) -> (Vec<PathBuf>, Vec<CollectError>) {
 
 /// The files of the folder `file` is in, with any that cannot be read, and the
 /// position of `file` among them.
-pub fn collect_adjacent(file: &Path) -> (Vec<PathBuf>, Vec<CollectError>, usize) {
-    let parent = file.parent().filter(|p| !p.as_os_str().is_empty());
-    let dir = parent.unwrap_or(Path::new("."));
+pub fn collect_adjacent(
+    file: &Path,
+    recover: &mut dyn FnMut(&Path),
+) -> (Vec<PathBuf>, Vec<CollectError>, usize) {
+    let dir = folder_of(file);
     let mut paths = Vec::new();
-    let errors: Vec<_> = list_dir(dir, &mut paths)
+    let errors: Vec<_> = list_recovering(dir, &mut paths, recover)
         .err()
         .map(|source| CollectError {
             path: dir.to_path_buf(),
@@ -70,7 +84,7 @@ pub fn collect_adjacent(file: &Path) -> (Vec<PathBuf>, Vec<CollectError>, usize)
         .into_iter()
         .collect();
     // Keeps names as they were given.
-    if parent.is_none() {
+    if file.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         for path in &mut paths {
             if let Ok(name) = path.strip_prefix(".") {
                 *path = name.to_path_buf();
@@ -90,9 +104,31 @@ pub fn collect_adjacent(file: &Path) -> (Vec<PathBuf>, Vec<CollectError>, usize)
     (paths, errors, index)
 }
 
+/// The folder `file` is in.
+pub fn folder_of(file: &Path) -> &Path {
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty());
+    parent.unwrap_or(Path::new("."))
+}
+
+fn list_recovering(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    recover: &mut dyn FnMut(&Path),
+) -> io::Result<()> {
+    let before = out.len();
+    let mut traces = false;
+    let listed = list_dir(dir, out, &mut traces);
+    if !traces {
+        return listed;
+    }
+    recover(dir);
+    out.truncate(before);
+    list_dir(dir, out, &mut traces)
+}
+
 /// Appends the visible regular files (and symlinks to them) of `dir`, in
-/// natural order.
-fn list_dir(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+/// natural order. `traces` tells of names an interrupted rename left.
+fn list_dir(dir: &Path, out: &mut Vec<PathBuf>, traces: &mut bool) -> io::Result<()> {
     let mut names = Vec::new();
     let mut result = Ok(());
     for entry in std::fs::read_dir(dir)? {
@@ -105,6 +141,7 @@ fn list_dir(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
         };
         let name = entry.file_name();
         if name.as_bytes().starts_with(b".") {
+            *traces |= order::rename::is_trace(&name);
             continue;
         }
         // Comes from d_type; only symlinks need a stat.
@@ -195,7 +232,7 @@ mod tests {
             std::fs::write(dir.join(name), "").unwrap();
         }
         for (file, want, at) in [("c", vec!["a", "c"], 1), (".b", vec![".b", "a", "c"], 0)] {
-            let (paths, errors, index) = collect_adjacent(&dir.join(file));
+            let (paths, errors, index) = collect_adjacent(&dir.join(file), &mut |_| {});
             let names: Vec<_> = paths.iter().map(|p| p.file_name().unwrap()).collect();
             assert!(errors.is_empty());
             assert_eq!(

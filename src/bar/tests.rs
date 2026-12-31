@@ -14,6 +14,7 @@ fn data() -> BarData<'static> {
         format: Some("jpeg"),
         mtime: Some(0),
         marks: 2,
+        cut: 0,
         keys: "gg",
         order_modified: true,
         loading: true,
@@ -59,6 +60,8 @@ fn values() {
     assert_eq!(value(Module::Scale, &d), "25%");
     assert_eq!(value(Module::Filesize, &d), "3.0 MiB");
     assert_eq!(value(Module::Marks, &d), "2 marked");
+    let cut = BarData { cut: 3, ..d };
+    assert_eq!(value(Module::Marks, &cut), "2 marked, 3 cut");
     let empty = BarData::default();
     for m in Module::ALL {
         assert_eq!(value(m, &empty), "", "{}", m.name());

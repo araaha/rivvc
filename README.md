@@ -35,6 +35,32 @@ keyboard only:
 Thumbnails are cached in `$XDG_CACHE_HOME/rivvc` (or `~/.cache/rivvc`) and are
 prepared while you look at images; see `[thumbnails]` in the example.
 
+### Order
+
+These act on the marked files, or on the one under the cursor. Marked files that
+are apart are gathered first.
+
+| Keys | What they do |
+|---|---|
+| `H` `J` `K` `L` | move left, down, up, right; `5L` moves five places |
+| `d`, then `p` / `P` | cut, then paste after / before the cursor; `Esc` puts back what is cut |
+| `12gm` | move to position 12 |
+| `gH` / `gL` | move to the start / end |
+| `u` / `Ctrl+r` | undo / redo |
+| `gs` | back to the natural order of the names |
+| `W` | rename the files to match the order |
+
+The order of a folder is saved as you go, in `$XDG_STATE_HOME/rivvc` (or
+`~/.local/state/rivvc`), and used the next time you open the folder, or a file in
+it with `adjacent = true`. The files are not touched. New ones come last.
+
+`W` does touch them: it gives the images the names `001.jpg`, `002.png` and so
+on. It first tells how many files would be renamed, and only `y` does it. Files
+that are not images keep their names, and nothing is ever overwritten: if a name
+is taken by a file that is not in the list, nothing is renamed. If rivvc or the
+computer stops halfway, the old names are put back when the folder is opened with
+rivvc again. `u` does not undo a renaming.
+
 ## Marks
 
 These work in the viewer and the gallery. The bar tells how many files are

@@ -5,6 +5,7 @@ use std::time::Instant;
 use rivvc::action::{Action, Direction, ScaleMode};
 use rivvc::browse::Nav;
 use rivvc::keymap::Match;
+use rivvc::order::model::Model;
 use rivvc::view;
 
 use super::{App, Error, Global, MAX_KEYMAP_SIZE};
@@ -198,6 +199,13 @@ impl App {
         }
         let now = Instant::now();
         self.message = None;
+        // 'y', also with Caps Lock.
+        let yes = matches!(input.sym, 0x59 | 0x79) && !input.mods.ctrl && !input.mods.alt;
+        if self.answer(yes) {
+            self.repeat.cancel();
+            self.repeating = None;
+            return self.engine.clear();
+        }
         self.sight.key(!self.engine.pending().is_empty());
         let matches = self.engine.feed(&self.config.keys, self.mode(), input, now);
         // What the key did by itself can be repeated by holding it, without
@@ -275,7 +283,7 @@ impl App {
     /// `last`; other actions ignore it.
     fn act(&mut self, action: &Action, count: Option<u32>) {
         // Keys received along with the one that quits.
-        if self.quit {
+        if self.quit || self.wait_for_rename(action) {
             return;
         }
         if self.gallery.active && self.gallery_act(action, count) {
@@ -320,6 +328,9 @@ impl App {
                 self.message = None;
                 if let Some(browser) = &mut self.browser {
                     browser.order_mut().end_visual(false);
+                    if self.gallery.active {
+                        browser.reorder(Model::cancel_cut);
+                    }
                 }
             }
             Action::ToggleMark
@@ -334,7 +345,18 @@ impl App {
             Action::Remove => self.remove_from_list(),
             Action::PrintQuit => self.print_quit(),
             Action::SwitchMode(mode) => self.switch_mode(mode),
-            // Slideshow, cut and paste and the rest do not exist yet.
+            Action::Cut
+            | Action::PasteAfter
+            | Action::PasteBefore
+            | Action::Nudge(_)
+            | Action::MoveToPosition
+            | Action::MoveToStart
+            | Action::MoveToEnd
+            | Action::Sort
+            | Action::Undo
+            | Action::Redo => self.order_act(action, count),
+            Action::WriteOrder => self.write_order(),
+            // Slideshow, reloading and the rest do not exist yet.
             _ => self.show_message("not implemented yet".into()),
         }
     }

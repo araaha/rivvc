@@ -177,6 +177,57 @@ pub enum Recovery {
     Completed(Vec<Rename>, Vec<OsString>),
 }
 
+impl Recovery {
+    /// For the user; `None` if there is nothing to say.
+    pub fn message(&self) -> Option<String> {
+        let list = |names: &[OsString]| {
+            let names: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
+            names.join(", ")
+        };
+        let text = match self {
+            Self::Clean => return None,
+            Self::RolledBack(_) => "an interrupted rename was undone".into(),
+            Self::Stranded(names) => {
+                format!("left hidden by an interrupted rename: {}", list(names))
+            }
+            Self::Missing(names) => {
+                format!(
+                    "an interrupted rename was undone, but not found: {}",
+                    list(names)
+                )
+            }
+            Self::Moved { moved, missing } => {
+                let mut text = "an interrupted rename was undone, except:".to_owned();
+                for r in moved {
+                    text += &format!(" {:?} is now {:?};", r.from, r.to);
+                }
+                if !missing.is_empty() {
+                    text += &format!(" not found: {}", list(missing));
+                }
+                text.trim_end_matches(';').to_owned()
+            }
+            Self::Completed(_, missing) if missing.is_empty() => {
+                "the last rename had finished".into()
+            }
+            Self::Completed(_, missing) => {
+                format!("the last rename had finished; not found: {}", list(missing))
+            }
+        };
+        Some(text)
+    }
+}
+
+/// A name that only a rename uses, so that there may be something to recover.
+pub fn is_trace(name: &OsStr) -> bool {
+    name == journal::NAME || journal::temp_index(name).is_some()
+}
+
+/// Why renaming in `dir` is riskier than usual, if it is: the drive may go
+/// away while files have temporary names.
+pub fn caution(dir: &Path) -> Option<&'static str> {
+    dir::caution(dir)
+}
+
 /// The changes [`rename`] would make, after all its checks.
 pub fn plan(dir: &Path, names: &[OsString]) -> Result<Vec<Rename>, Error> {
     let dir = open(dir)?;

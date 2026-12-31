@@ -169,6 +169,8 @@ pub struct BarData<'a> {
     /// Seconds since the Unix epoch.
     pub mtime: Option<i64>,
     pub marks: usize,
+    /// Files waiting to be pasted.
+    pub cut: usize,
     pub keys: &'a str,
     pub order_modified: bool,
     pub loading: bool,
@@ -189,7 +191,12 @@ fn value<'a>(module: Module, data: &BarData<'a>) -> Cow<'a, str> {
         Module::Filesize => owned(data.filesize.map(file_size)),
         Module::Format => data.format.unwrap_or_default().into(),
         Module::Mtime => owned(data.mtime.and_then(local_time)),
-        Module::Marks => owned((data.marks > 0).then(|| format!("{} marked", data.marks))),
+        Module::Marks => owned(match (data.marks, data.cut) {
+            (0, 0) => None,
+            (marks, 0) => Some(format!("{marks} marked")),
+            (0, cut) => Some(format!("{cut} cut")),
+            (marks, cut) => Some(format!("{marks} marked, {cut} cut")),
+        }),
         Module::Keys => data.keys.into(),
         Module::OrderModified => if data.order_modified { "[+]" } else { "" }.into(),
         Module::Loading => if data.loading { "loading…" } else { "" }.into(),

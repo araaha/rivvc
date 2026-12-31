@@ -15,7 +15,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 use crate::cache::{Cache, Value, levels_bytes};
 use crate::decode::{self, DecodeError, Image};
-use crate::order::model::Model;
+use crate::order::model::{Changed, Model};
+use crate::order::rename::{self, Rename};
+use crate::order::saved;
 use crate::thumb::Stamp;
 use crate::{files, render};
 
@@ -56,6 +58,10 @@ pub struct Opened {
     image: Option<Arc<Image>>,
     /// Of the file `image` came from.
     stamp: Option<Stamp>,
+    /// The folder, if these are the files of just one.
+    folder: Option<PathBuf>,
+    /// What the user should be told.
+    notice: Option<String>,
 }
 
 /// Collects the files and decodes the first good one, reporting problems to
@@ -63,21 +69,57 @@ pub struct Opened {
 ///
 /// With `adjacent`, a single file argument stands for its whole folder,
 /// starting at that file. Without `load`, for a start in the gallery, nothing
-/// is decoded. A path given twice is listed once.
+/// is decoded. A path given twice is listed once. The files of a single folder
+/// have the order saved for it. An interrupted rename is recovered first.
 pub fn open(args: &[OsString], adjacent: bool, load: bool) -> Option<Opened> {
-    let (paths, errors, start) = match args {
-        [file] if adjacent && Path::new(file).is_file() => files::collect_adjacent(Path::new(file)),
+    let mut notice = None;
+    let mut recover = |dir: &Path| {
+        let message = match rename::recover(dir) {
+            Ok(recovery) => recovery.message(),
+            Err(e) => Some(e.to_string()),
+        };
+        notice = message
+            .map(|m| format!("{}: {m}", dir.display()))
+            .or(notice.take());
+    };
+    let mut folder = None;
+    let (mut paths, errors, mut start) = match args {
+        [file] if adjacent && Path::new(file).is_file() => {
+            folder = Some(files::folder_of(Path::new(file)));
+            files::collect_adjacent(Path::new(file), &mut recover)
+        }
         _ => {
-            let (paths, errors) = files::collect(args);
+            if let [dir] = args
+                && Path::new(dir).is_dir()
+            {
+                folder = Some(Path::new(dir));
+            }
+            let (paths, errors) = files::collect_recovering(args, &mut recover);
             (paths, errors, 0)
         }
     };
+    if let Some(folder) = folder
+        && let Some(state) = saved::default_dir()
+    {
+        let given = matches!(args, [file] if Path::new(file) != folder);
+        let wanted = paths.get(start).filter(|_| given).cloned();
+        paths = saved::arrange(&state, folder, paths);
+        start = wanted
+            .and_then(|w| paths.iter().position(|p| *p == w))
+            .unwrap_or(0);
+    }
     for e in errors {
         errln!("rivvc: {e}");
     }
     let (paths, start) = unique(paths, start);
+    let folder = folder.map(Path::to_path_buf);
     if load {
-        return open_paths(paths, start, decode::decode_file);
+        let opened = open_paths(paths, start, decode::decode_file)?;
+        return Some(Opened {
+            folder,
+            notice,
+            ..opened
+        });
     }
     if paths.is_empty() {
         errln!("rivvc: no image could be decoded");
@@ -89,6 +131,8 @@ pub fn open(args: &[OsString], adjacent: bool, load: bool) -> Option<Opened> {
         paths,
         image: None,
         stamp: None,
+        folder,
+        notice,
     })
 }
 
@@ -120,6 +164,8 @@ fn open_paths(
                     index,
                     image: Some(Arc::new(image)),
                     stamp,
+                    folder: None,
+                    notice: None,
                 });
             }
             Err(e) => report(path, &e),
@@ -331,6 +377,9 @@ impl Shared {
 pub struct Browser {
     paths: Vec<PathBuf>,
     bad: Vec<bool>,
+    /// As in `Opened`.
+    folder: Option<PathBuf>,
+    notice: Option<String>,
     /// The list of files, in the order shown, with the gallery's cursor.
     order: Model,
     /// Counts the changes to the list.
@@ -391,6 +440,8 @@ impl Browser {
             index,
             image,
             stamp,
+            folder,
+            notice,
         } = opened;
         let mut cache = Cache::new(budget);
         let mut sizes = HashMap::new();
@@ -421,6 +472,8 @@ impl Browser {
             fresh,
             paths,
             bad,
+            folder,
+            notice,
             current: index,
             pending: None,
             forward: true,
@@ -505,13 +558,51 @@ impl Browser {
         &self.order
     }
 
-    /// For the cursor and the marks. Changes to the order itself also need the
-    /// revision moved on.
+    /// For the cursor and the marks; `reorder` is for the order itself.
     pub fn order_mut(&mut self) -> &mut Model {
         &mut self.order
     }
 
-    /// Changes whenever files leave the list.
+    /// Changes to the order, only while the gallery is up. Returns whether
+    /// anything did change.
+    pub fn reorder(&mut self, change: impl FnOnce(&mut Model) -> Changed) -> bool {
+        debug_assert!(self.paused);
+        let changed = change(&mut self.order).is_some();
+        self.revision += u64::from(changed);
+        changed
+    }
+
+    /// Files of the one folder there is have been given other names, all at
+    /// once. Only while the gallery is up.
+    pub fn renamed(&mut self, renames: &[Rename]) {
+        debug_assert!(self.paused);
+        let to: HashMap<&OsStr, &OsStr> = (renames.iter())
+            .map(|r| (r.from.as_os_str(), r.to.as_os_str()))
+            .collect();
+        let mut changes = Vec::with_capacity(renames.len());
+        for &id in self.order.full_order() {
+            let path = &mut self.paths[id as usize];
+            if let Some(to) = path.file_name().and_then(|name| to.get(name)) {
+                let new = path.with_file_name(to);
+                let old = std::mem::replace(path, new.clone());
+                changes.push((old.into_os_string(), new.into_os_string()));
+            }
+        }
+        self.order.apply_renames(&changes);
+        self.revision += 1;
+    }
+
+    /// The folder, if these are the files of just one.
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// What the user should be told about opening the files, once.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
+    /// Changes whenever the list does, or the path of a file in it.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -575,8 +666,10 @@ impl Browser {
         }
     }
 
-    /// Goes to the file under the cursor. Returns as `navigate` does.
+    /// Goes to the file under the cursor. What has been cut and not pasted is
+    /// put back. Returns as `navigate` does.
     pub fn leave_gallery(&mut self) -> bool {
+        self.reorder(Model::cancel_cut);
         self.paused = false;
         // Preloading waits for the frame.
         self.drawn = false;

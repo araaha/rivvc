@@ -119,6 +119,7 @@ pub(super) const GALLERY: &[(&str, &str)] = &[
     ("gm", "move-to-position"),
     ("gH", "move-to-start"),
     ("gL", "move-to-end"),
+    ("gs", "sort"),
     ("u", "undo"),
     ("<C-r>", "redo"),
     ("W", "write-order"),

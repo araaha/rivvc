@@ -3,6 +3,7 @@
 mod exec;
 mod gallery;
 mod marks;
+mod order;
 mod seat;
 mod status;
 
@@ -21,6 +22,8 @@ use rivvc::bar::Position;
 use rivvc::browse::{Browser, Opened};
 use rivvc::config::Config;
 use rivvc::keymap::Engine;
+use rivvc::order::rename::{self, Rename};
+use rivvc::order::saved::Saver;
 use rivvc::render::{self, CpuRenderer, Renderer};
 use rivvc::repeat::Repeat;
 use rivvc::text::{self, TextRenderer};
@@ -256,6 +259,11 @@ struct Buffer {
 enum Async {
     Ran(exec::Ran),
     Font(Result<Box<TextRenderer>, text::Error>),
+    /// The order could not be saved.
+    NotSaved(io::Error),
+    /// What renaming would do, and the question to ask, with its number.
+    Planned(u64, Result<(String, order::Plan), String>),
+    Renamed(Result<Vec<Rename>, rename::Error>),
 }
 
 /// Hands results to the event loop and wakes it.
@@ -345,6 +353,14 @@ struct App {
     message: Option<(String, Instant)>,
     info: status::FileInfo,
     gallery: gallery::Gallery,
+
+    /// Started by the first change to the order.
+    saver: Option<Saver>,
+    renaming: order::Renaming,
+    /// Counts the plans asked for, to know the latest.
+    planned: u64,
+    /// Quit once the files have been renamed.
+    quit_after: bool,
 }
 
 /// Opens the window and runs until it is closed. `decoded` reaches the end of
@@ -411,6 +427,10 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         message: None,
         info: status::FileInfo::default(),
         gallery,
+        saver: None,
+        renaming: order::Renaming::default(),
+        planned: 0,
+        quit_after: false,
     };
     if app.config.exec_disabled {
         app.notify("key bindings could not all be read: exec is off".into());
@@ -428,99 +448,110 @@ pub fn run(conn: Conn, config: Config, decoder: Decoder, decoded: UnixStream) ->
         .request(DISPLAY, request::DISPLAY_SYNC)
         .uint(registry_done);
 
-    let mut decoder = Some((decoder, decoded));
-    let mut warmed = false;
-    let mut open = true;
-    loop {
-        // Everything already received is handled before drawing, so that
-        // queued configures collapse into one frame.
-        while let Some(e) = app.next_event()? {
-            app.handle(e)?;
-        }
-        if app.quit {
-            return Ok(());
-        }
-        if !open {
-            return Err(Error::Disconnected);
-        }
-        app.take_results();
-        app.expire_message();
-        app.keys_tick();
-        app.repeat_tick();
-        let drew = app.draw()?;
-        if let Err(e) = app.conn.flush() {
-            return Err(app.write_error(e));
-        }
-        // Lets the preloading start.
-        if drew && let Some(browser) = &mut app.browser {
-            browser.drawn();
-        }
-        app.thumbnails_tick();
-        // Spawning the render threads while the compositor works on our first
-        // requests keeps it off the path to the first frame.
-        if !warmed && app.surface != 0 {
-            render::warm_up();
-            warmed = true;
-        }
-        // Compiling the keymap takes milliseconds: not before the first frame.
-        if app.shown.is_some() {
-            app.load_keymap();
-        }
-
-        // Further event sources join this array.
-        let watch = |fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let decode_fd = decoder.as_ref().map_or(-1, |(_, s)| s.as_raw_fd());
-        let browser_fd = app.browser.as_ref().map_or(-1, Browser::fd);
-        let mut fds = [
-            watch(app.conn.fd()),
-            watch(decode_fd),
-            watch(browser_fd),
-            watch(app.wake.0.as_raw_fd()),
-            watch(app.gallery.fd()),
-        ];
-        let timeout = app.timeout(Instant::now());
-        // SAFETY: a valid array of the given length; negative fds are ignored.
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(Error::Io("poll failed", e));
-        }
-        if fds[1].revents != 0
-            && let Some((thread, _)) = decoder.take()
-        {
-            let opened = thread.join().ok().flatten().ok_or(Error::NoImage)?;
-            let limit = usize::try_from(app.config.viewer.memory_limit)
-                .map_or(usize::MAX, |mb| mb.saturating_mul(1 << 20));
-            let browser = Browser::new(opened, limit).map_err(|e| Error::Io("cannot browse", e))?;
-            app.browser = Some(browser);
-            if app.config.gallery.start {
-                app.switch_mode(Mode::Gallery);
-            } else {
-                app.image_changed();
-            }
-        }
-        if fds[2].revents != 0 && app.browser.as_mut().is_some_and(Browser::process) {
-            app.image_changed();
-        }
-        if fds[4].revents != 0 {
-            app.gallery.take();
-        }
-        if fds[0].revents != 0 {
-            open = app
-                .conn
-                .fill()
-                .map_err(|e| Error::Io("cannot read from the compositor", e))?;
-        }
-    }
+    let result = app.event_loop(decoder, decoded);
+    app.finish();
+    result
 }
 
 impl App {
+    fn event_loop(&mut self, decoder: Decoder, decoded: UnixStream) -> Result<(), Error> {
+        let mut decoder = Some((decoder, decoded));
+        let mut warmed = false;
+        let mut open = true;
+        loop {
+            // Everything already received is handled before drawing, so that
+            // queued configures collapse into one frame.
+            while let Some(e) = self.next_event()? {
+                self.handle(e)?;
+            }
+            self.take_results();
+            if self.quit {
+                return Ok(());
+            }
+            if !open {
+                return Err(Error::Disconnected);
+            }
+            self.expire_message();
+            self.keys_tick();
+            self.repeat_tick();
+            let drew = self.draw()?;
+            if let Err(e) = self.conn.flush() {
+                return Err(self.write_error(e));
+            }
+            // Lets the preloading start.
+            if drew && let Some(browser) = &mut self.browser {
+                browser.drawn();
+            }
+            self.thumbnails_tick();
+            // Spawning the render threads while the compositor works on our first
+            // requests keeps it off the path to the first frame.
+            if !warmed && self.surface != 0 {
+                render::warm_up();
+                warmed = true;
+            }
+            // Compiling the keymap takes milliseconds: not before the first frame.
+            if self.shown.is_some() {
+                self.load_keymap();
+            }
+
+            // Further event sources join this array.
+            let watch = |fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let decode_fd = decoder.as_ref().map_or(-1, |(_, s)| s.as_raw_fd());
+            let browser_fd = self.browser.as_ref().map_or(-1, Browser::fd);
+            let mut fds = [
+                watch(self.conn.fd()),
+                watch(decode_fd),
+                watch(browser_fd),
+                watch(self.wake.0.as_raw_fd()),
+                watch(self.gallery.fd()),
+            ];
+            let timeout = self.timeout(Instant::now());
+            // SAFETY: a valid array of the given length; negative fds are ignored.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(Error::Io("poll failed", e));
+            }
+            if fds[1].revents != 0
+                && let Some((thread, _)) = decoder.take()
+            {
+                let opened = thread.join().ok().flatten().ok_or(Error::NoImage)?;
+                let limit = usize::try_from(self.config.viewer.memory_limit)
+                    .map_or(usize::MAX, |mb| mb.saturating_mul(1 << 20));
+                let mut browser =
+                    Browser::new(opened, limit).map_err(|e| Error::Io("cannot browse", e))?;
+                let notice = browser.take_notice();
+                self.browser = Some(browser);
+                if let Some(notice) = notice {
+                    self.notify(notice);
+                }
+                if self.config.gallery.start {
+                    self.switch_mode(Mode::Gallery);
+                } else {
+                    self.image_changed();
+                }
+            }
+            if fds[2].revents != 0 && self.browser.as_mut().is_some_and(Browser::process) {
+                self.image_changed();
+            }
+            if fds[4].revents != 0 {
+                self.gallery.take();
+            }
+            if fds[0].revents != 0 {
+                open = self
+                    .conn
+                    .fill()
+                    .map_err(|e| Error::Io("cannot read from the compositor", e))?;
+            }
+        }
+    }
+
     fn next_event(&mut self) -> Result<Option<Event>, Error> {
         let objects = &self.objects;
         let takes_fd = |h: &Header| {
@@ -551,6 +582,9 @@ impl App {
         while let Ok(result) = self.results.1.try_recv() {
             match result {
                 Async::Ran(ran) => self.ran(ran),
+                Async::NotSaved(e) => self.notify(format!("order not saved: {e}")),
+                Async::Planned(serial, plan) => self.planned(serial, plan),
+                Async::Renamed(result) => self.renamed(result),
                 Async::Font(Ok(text)) => {
                     self.font_pending = false;
                     if text.is_fallback() {
@@ -641,6 +675,8 @@ impl App {
                     if let Some(shown) = &self.shown {
                         let sight = if shown.seen { shown.sight } else { 0 };
                         self.sight.presented(sight, self.told);
+                        let text = shown.bar.as_ref().and_then(|b| b.message.clone());
+                        self.prompt_presented(text.as_deref());
                     }
                 }
                 // The server destroys callbacks; delete_id follows.
@@ -991,7 +1027,7 @@ impl App {
             // For the notice, even with the bar hidden.
             self.load_font();
         }
-        let bar = if self.config.bar.visible && !empty {
+        let bar = if self.bar_visible() && !empty {
             self.bar_height(h, ratio)
         } else {
             0

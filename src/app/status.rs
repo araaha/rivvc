@@ -28,9 +28,11 @@ pub(super) struct BarState {
     /// `App::sight_id`.
     file: u64,
     marks: usize,
+    cut: usize,
+    modified: bool,
     visual: bool,
     keys: String,
-    message: Option<String>,
+    pub message: Option<String>,
 }
 
 /// Facts about the file of the image shown.
@@ -85,6 +87,11 @@ impl App {
         }
     }
 
+    /// A question is shown even if the bar is not.
+    pub(super) fn bar_visible(&self) -> bool {
+        self.config.bar.visible || self.prompt().is_some()
+    }
+
     pub(super) fn toggle_bar(&mut self) {
         self.config.bar.visible = !self.config.bar.visible;
         if self.config.bar.visible {
@@ -134,9 +141,14 @@ impl App {
             loading: browser.is_pending(),
             file: self.sight_id(),
             marks: browser.order().mark_count(),
+            cut: browser.order().cut_ids().len(),
+            modified: browser.folder().is_some() && !browser.order().is_natural(),
             visual: browser.order().is_visual(),
             keys: self.engine.pending().to_owned(),
-            message: self.message.as_ref().map(|(m, _)| m.clone()),
+            message: match self.prompt() {
+                Some(prompt) => Some(prompt.to_owned()),
+                None => self.message.as_ref().map(|(m, _)| m.clone()),
+            },
         })
     }
 
@@ -154,7 +166,11 @@ impl App {
             scale,
             &self.config.bar,
             self.config.background | 0xff00_0000,
-            state.message.as_deref().unwrap_or("No files left"),
+            match &state.message {
+                Some(message) => message,
+                None if state.cut > 0 => "Every file is cut: paste them, or cancel",
+                None => "No files left",
+            },
         );
     }
 
@@ -221,8 +237,9 @@ impl App {
             format: format.as_deref(),
             mtime: self.info.mtime,
             marks: state.marks,
+            cut: state.cut,
             keys: &state.keys,
-            order_modified: false,
+            order_modified: state.modified,
             loading: state.loading,
         };
         // A message takes the whole bar, whatever modules are configured, but

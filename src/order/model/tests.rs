@@ -119,6 +119,36 @@ fn cut_and_paste() {
 }
 
 #[test]
+fn what_is_cut_is_not_marked() {
+    let mut m = model("abcdef");
+    mark(&mut m, &[1, 3]);
+    let revision = m.marks_revision();
+    m.cut();
+    assert_eq!(m.mark_count(), 0);
+    assert_ne!(m.marks_revision(), revision);
+    m.cancel_cut();
+    assert_eq!(
+        (m.mark_count(), m.is_marked(1), m.is_marked(3)),
+        (2, true, true)
+    );
+    m.cut();
+    m.paste_after();
+    assert_eq!(m.mark_count(), 0);
+}
+
+#[test]
+fn sorting_is_one_undoable_step() {
+    let mut m = model("cab");
+    assert!(m.sort().is_some());
+    assert_eq!(shown(&m), "abc");
+    assert!(m.is_natural() && m.sort().is_none());
+    m.undo();
+    assert_eq!(shown(&m), "cab");
+    m.cut();
+    assert_eq!(m.sort(), None);
+}
+
+#[test]
 fn cutting_everything_is_recoverable() {
     let mut m = model("abc");
     mark(&mut m, &[0, 1, 2]);
@@ -314,6 +344,8 @@ fn random_operations() {
         let start: Vec<OsString> = (0..rng.below(20)).map(|i| os(&i.to_string())).collect();
         let mut names: HashSet<OsString> = start.iter().cloned().collect();
         let mut marked = BTreeSet::new();
+        // To be marked again if the cut is cancelled.
+        let mut cut = BTreeSet::new();
         let mut m = Model::new(start);
         for step in 0..600 {
             let before = (m.full_order().to_vec(), m.ids().to_vec(), m.cursor_id());
@@ -342,6 +374,7 @@ fn random_operations() {
                 }
                 3 if rng.below(3) == 0 => {
                     marked.clear();
+                    cut.clear();
                     m.clear_marks()
                 }
                 3 => m.nudge_left(rng.below(4)),
@@ -351,11 +384,26 @@ fn random_operations() {
                 7 => m.move_to(pos),
                 8 => m.move_to_end(),
                 9 => m.move_to_start(),
-                10 => m.cut(),
-                11 => m.paste_before(),
-                12 => m.paste_after(),
-                13 => m.cancel_cut(),
-                14 => m.undo(),
+                10 => {
+                    cut.append(&mut marked);
+                    m.cut()
+                }
+                11 | 12 => {
+                    cut.clear();
+                    if op == 11 {
+                        m.paste_before()
+                    } else {
+                        m.paste_after()
+                    }
+                }
+                13 => {
+                    marked.append(&mut cut);
+                    m.cancel_cut()
+                }
+                14 => {
+                    marked.append(&mut cut);
+                    m.undo()
+                }
                 15 => m.redo(),
                 16 => {
                     names.insert(fresh.clone());
@@ -365,6 +413,7 @@ fn random_operations() {
                     Some(name) => {
                         names.remove(&name);
                         marked.remove(&m.id_of(&name).unwrap());
+                        cut.remove(&m.id_of(&name).unwrap());
                         m.remove(&name)
                     }
                     None => None,
@@ -376,6 +425,7 @@ fn random_operations() {
                             && m.id_of(&old).is_some()
                         {
                             marked.remove(&id);
+                            cut.remove(&id);
                         }
                         names.remove(&old);
                         names.insert(fresh.clone());

@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// What `lstat` tells about a name.
@@ -224,12 +224,74 @@ impl Dir {
 
 /// FAT and exFAT make inode numbers up as files are looked up.
 fn has_unstable_inodes(dir: &File) -> bool {
-    const MSDOS: u32 = 0x4d44;
-    const EXFAT: u32 = 0x2011_bab0;
+    matches!(filesystem(dir), Some(MSDOS | EXFAT))
+}
+
+const MSDOS: u32 = 0x4d44;
+const EXFAT: u32 = 0x2011_bab0;
+
+/// The magic number of the filesystem.
+fn filesystem(dir: &File) -> Option<u32> {
     // SAFETY: a zeroed statfs is a valid value and fstatfs writes only into it.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     let ret = unsafe { libc::fstatfs(dir.as_raw_fd(), &mut st) };
-    ret == 0 && matches!(st.f_type as u32, MSDOS | EXFAT)
+    (ret == 0).then_some(st.f_type as u32)
+}
+
+/// What about the drive of `path` makes it likely to go away.
+pub(super) fn caution(path: &Path) -> Option<&'static str> {
+    // NFS, SMB, CIFS, SMB2, 9P, Ceph, AFS and AFS in the kernel.
+    const NETWORK: [u32; 8] = [
+        0x6969,
+        0x517b,
+        0xff53_4d42,
+        0xfe53_4d42,
+        0x0102_1997,
+        0x00c3_6400,
+        0x5346_414f,
+        0x6b41_4653,
+    ];
+    let dir = File::open(path).ok()?;
+    let kind = filesystem(&dir)?;
+    let device = dir.metadata().ok()?.dev();
+    let mount = mount(device);
+    // Such as sshfs.
+    let remote = mount.as_ref().is_some_and(|(kind, _)| {
+        ["fuse.sshfs", "fuse.rclone", "fuse.gvfsd-fuse", "fuse.davfs"].contains(&kind.as_str())
+    });
+    if remote || NETWORK.contains(&kind) {
+        return Some("a network drive");
+    }
+    // Some filesystems, as Btrfs, have device numbers of their own.
+    let device = match mount {
+        Some((_, source)) if source.starts_with('/') => {
+            std::fs::metadata(source).map_or(device, |m| m.rdev())
+        }
+        _ => device,
+    };
+    let (major, minor) = (libc::major(device), libc::minor(device));
+    let device = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok();
+    let removable = device.is_some_and(|d| {
+        let flag = |d: &Path| std::fs::read(d.join("removable")).is_ok_and(|f| f == b"1\n");
+        let usb = d
+            .components()
+            .any(|c| c.as_os_str().as_bytes().starts_with(b"usb"));
+        // A partition has the flag on its disk.
+        usb || flag(&d) || d.parent().is_some_and(flag)
+    });
+    (removable || matches!(kind, MSDOS | EXFAT)).then_some("a removable drive")
+}
+
+/// The filesystem type and source of the mount with this device number.
+fn mount(device: u64) -> Option<(String, String)> {
+    let wanted = format!("{}:{}", libc::major(device), libc::minor(device));
+    let table = std::fs::read("/proc/self/mountinfo").ok()?;
+    let table = String::from_utf8_lossy(&table);
+    let line = table
+        .lines()
+        .find(|l| l.split(' ').nth(2) == Some(&wanted))?;
+    let mut fields = line.split_once(" - ")?.1.split(' ');
+    Some((fields.next()?.into(), fields.next()?.into()))
 }
 
 #[cfg(not(test))]
