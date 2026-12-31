@@ -4,6 +4,8 @@
 //! the result, and [`Browser::drawn`] after every frame it commits. It polls
 //! [`Browser::fd`] and calls [`Browser::process`] when that is readable.
 
+mod changes;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -16,10 +18,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use crate::cache::{Cache, Value, levels_bytes};
 use crate::decode::{self, DecodeError, Image, Probe};
 use crate::order::model::{Changed, Model};
-use crate::order::rename::{self, Rename};
+use crate::order::rename;
 use crate::order::saved;
 use crate::thumb::Stamp;
 use crate::{files, render};
+
+pub use changes::Applied;
 
 /// Images decoded ahead in the direction of travel, and behind it.
 const AHEAD: usize = 4;
@@ -434,6 +438,14 @@ pub struct Browser {
     stamps: HashMap<usize, Stamp>,
     fresh: Vec<usize>,
     current: usize,
+    /// The image shown before the current one.
+    previous: Option<usize>,
+    /// The file of the current image has changed since it was decoded.
+    outdated: bool,
+    /// Those of `decoding` whose file has changed or moved since.
+    stale: HashSet<usize>,
+    /// Names of files that commands made disappear.
+    vanished: HashSet<OsString>,
     /// The file being decoded for a navigation, and how it was chosen.
     pending: Option<(usize, Query)>,
     /// Direction of travel.
@@ -525,6 +537,10 @@ impl Browser {
             folder,
             notice,
             current: index,
+            previous: None,
+            outdated: false,
+            stale: HashSet::new(),
+            vanished: HashSet::new(),
             pending: None,
             forward: true,
             drawn: false,
@@ -623,26 +639,6 @@ impl Browser {
         let changed = change(&mut self.order).is_some();
         self.revision += u64::from(changed);
         changed
-    }
-
-    /// Files of the one folder there is have been given other names, all at
-    /// once. Only while the gallery is up.
-    pub fn renamed(&mut self, renames: &[Rename]) {
-        debug_assert!(self.paused);
-        let to: HashMap<&OsStr, &OsStr> = (renames.iter())
-            .map(|r| (r.from.as_os_str(), r.to.as_os_str()))
-            .collect();
-        let mut changes = Vec::with_capacity(renames.len());
-        for &id in self.order.full_order() {
-            let path = &mut self.paths[id as usize];
-            if let Some(to) = path.file_name().and_then(|name| to.get(name)) {
-                let new = path.with_file_name(to);
-                let old = std::mem::replace(path, new.clone());
-                changes.push((old.into_os_string(), new.into_os_string()));
-            }
-        }
-        self.order.apply_renames(&changes);
-        self.revision += 1;
     }
 
     /// The folder, if these are the files of just one.
@@ -746,12 +742,15 @@ impl Browser {
         // In ascending order.
         let (positions, listed): (Vec<usize>, Vec<u64>) =
             ids.filter(|(_, id)| wanted.contains(id)).unzip();
+        // Those that are cut have no position.
+        let cut = self.order.cut_ids().iter().filter(|id| wanted.contains(id));
+        let listed: Vec<u64> = listed.into_iter().chain(cut.copied()).collect();
         for &id in &listed {
             self.bad[id as usize] = true;
         }
         let paths = listed.iter().map(|&id| self.paths[id as usize].as_os_str());
         self.order.remove_all(paths);
-        self.revision += u64::from(!positions.is_empty());
+        self.revision += u64::from(!listed.is_empty());
         // Where a position is now.
         let shift = |p: usize| p - positions.partition_point(|&r| r < p);
         self.gap = shift(was);
@@ -877,12 +876,18 @@ impl Browser {
                 self.drop_queued(|_| false);
                 self.schedule();
             }
-            return false;
+            return self.reload_current();
         };
         if self.cache.get(target).is_some() {
             self.show(target);
             return true;
         }
+        self.wait_for(target, query)
+    }
+
+    /// Has a file decoded before all others, to be shown then. Returns true if
+    /// the image to show changed.
+    fn wait_for(&mut self, target: usize, query: Query) -> bool {
         self.pending = Some((target, query));
         // Already read and admitted: it only has to move to the front.
         let admitted = {
@@ -917,6 +922,12 @@ impl Browser {
             self.read.remove(at);
             self.decoding.remove(&target);
         }
+        if self.current != index {
+            self.previous = Some(self.current);
+            if std::mem::take(&mut self.outdated) {
+                self.cache.remove(self.current);
+            }
+        }
         self.current = index;
         if let Some(position) = self.order.position_of(index as u64) {
             self.order.set_cursor(position);
@@ -943,6 +954,11 @@ impl Browser {
         let mut changed = false;
         for done in done {
             match done {
+                Done::Read(Loaded { index, .. }) | Done::Decoded { index, .. }
+                    if self.stale.contains(&index) =>
+                {
+                    changed |= self.retry(index);
+                }
                 Done::Read(read) => {
                     self.reading.remove(&read.index);
                     match read.stamp {
@@ -1107,8 +1123,12 @@ impl Browser {
         self.in_flight.remove(&index);
         self.cache.release(index);
         let waited = self.pending.filter(|&(target, _)| target == index);
+        let reloaded = index == self.current && std::mem::take(&mut self.outdated);
         match result {
             Ok(image) => {
+                if reloaded {
+                    self.cache.remove(index);
+                }
                 let bytes = needed((image.width, image.height));
                 // More than was known if the size was not probed.
                 let size = self.sizes.entry(index).or_insert(bytes);
@@ -1127,11 +1147,20 @@ impl Browser {
                 if waited.is_some() {
                     self.show(index);
                 }
-                waited.is_some()
+                waited.is_some() || reloaded
             }
             Err(e) => {
                 report(&self.paths[index], &e);
                 self.bad[index] = true;
+                if reloaded {
+                    // The old image stays.
+                    self.notice = Some(format!("not reloaded: {e}"));
+                    if waited.is_some() {
+                        self.pending = None;
+                    }
+                    self.schedule();
+                    return false;
+                }
                 waited.is_some_and(|(_, query)| {
                     self.request(Query {
                         unasked: true,
@@ -1168,6 +1197,7 @@ impl Browser {
             let keep = keep(r.index);
             if !keep {
                 self.decoding.remove(&r.index);
+                self.stale.remove(&r.index);
             }
             keep
         });
@@ -1175,10 +1205,12 @@ impl Browser {
             let index = job.index();
             match job {
                 Job::Read { .. } => {
+                    self.stale.remove(&index);
                     self.decoding.remove(&index);
                     self.reading.remove(&index);
                 }
                 Job::Decode { .. } => {
+                    self.stale.remove(&index);
                     self.decoding.remove(&index);
                     self.in_flight.remove(&index);
                     self.cache.release(index);

@@ -526,6 +526,21 @@ impl Model {
         })
     }
 
+    /// Files appeared. The names must be new; their ids follow on the last
+    /// one, in this order.
+    pub fn add_all(&mut self, names: Vec<OsString>) -> Changed {
+        if names.is_empty() {
+            return None;
+        }
+        self.edit(|model| {
+            for name in names {
+                debug_assert!(!model.by_name.contains_key(&name));
+                model.insert(name);
+            }
+            Vec::new()
+        })
+    }
+
     /// A file disappeared.
     pub fn remove(&mut self, name: &OsStr) -> Changed {
         self.remove_all([name])

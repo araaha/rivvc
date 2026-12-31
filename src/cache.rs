@@ -161,6 +161,13 @@ impl Cache {
         }
     }
 
+    /// Drops an entry whatever its value, leaving any reservation.
+    pub fn remove(&mut self, index: usize) {
+        if let Some(entry) = self.entries.remove(&index) {
+            self.used -= entry.bytes();
+        }
+    }
+
     /// Evicts until within budget, for after the pinned image has changed.
     pub fn trim(&mut self, value: Value<'_>) {
         self.make_room(value.pinned, 0, value);

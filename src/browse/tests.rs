@@ -1019,3 +1019,196 @@ fn rushing_through_mixed_folders_renders_only_what_is_gone_to() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+fn changes(
+    added: &[&str],
+    removed: &[&str],
+    renamed: &[(&str, &str)],
+    modified: &[&str],
+) -> crate::watch::Changes {
+    let names = |names: &[&str]| names.iter().map(OsString::from).collect();
+    crate::watch::Changes {
+        added: names(added),
+        removed: names(removed),
+        renamed: renamed.iter().map(|(a, b)| (a.into(), b.into())).collect(),
+        modified: names(modified),
+        ..Default::default()
+    }
+}
+
+fn listed(browser: &Browser) -> Vec<&str> {
+    let ids = browser.order().ids().iter();
+    ids.map(|&id| browser.path_of(id).unwrap().to_str().unwrap())
+        .collect()
+}
+
+/// Files 0 to `count` of a folder that is being browsed.
+fn browsed(count: usize) -> Fixture {
+    let mut f = fixture(count, &[], ROOMY, 1);
+    f.browser.folder = Some(PathBuf::from("."));
+    f.browser.drawn();
+    f.settle();
+    f
+}
+
+#[test]
+fn files_come_go_and_get_other_names_at_once() {
+    let mut f = browsed(5);
+    let changes = changes(
+        &["9", "10"],
+        &["1"],
+        &[("2", "3"), ("3", "2"), ("4", "7")],
+        &[],
+    );
+    let applied = f.browser.apply(&changes);
+    assert!(applied.list && !applied.image && applied.modified.is_empty());
+    assert_eq!(listed(&f.browser), ["0", "3", "2", "7", "9", "10"]);
+    assert_eq!(f.browser.name(), "0");
+    f.settle();
+    // Each id goes on meaning its file.
+    f.browser.navigate(Nav::Last);
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert_eq!(
+        (f.browser.name(), f.browser.image().pixels[0]),
+        ("10".as_ref(), 10)
+    );
+    // Being told again changes nothing but what is really new.
+    let again = self::changes(&["9"], &["1"], &[], &[]);
+    assert_eq!(f.browser.apply(&again), Applied::default());
+}
+
+#[test]
+fn the_shown_file_going_shows_the_next_and_the_last_going_waits_for_new_ones() {
+    let mut f = browsed(2);
+    let applied = f.browser.apply(&changes(&[], &["0"], &[], &[]));
+    assert!(applied.image && f.browser.name() == "1");
+    f.browser.apply(&changes(&[], &["1"], &[], &[]));
+    assert!(f.browser.is_gone());
+    f.browser.apply(&changes(&["5"], &[], &[], &[]));
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert_eq!(
+        (f.browser.name(), f.browser.is_gone()),
+        ("5".as_ref(), false)
+    );
+}
+
+#[test]
+fn a_file_renamed_over_the_shown_one_takes_its_place() {
+    let mut f = browsed(3);
+    f.browser.apply(&changes(&[], &[], &[("2", "0")], &[]));
+    f.settle();
+    assert_eq!(listed(&f.browser).len(), 2);
+    assert!(!f.browser.is_gone() && f.browser.has_image());
+}
+
+#[test]
+fn a_changed_image_stays_until_the_new_one_is_there() {
+    let mut f = browsed(3);
+    let old = f.browser.image().clone();
+    f.started();
+    f.close(&[0]);
+    let applied = f.browser.apply(&changes(&[], &[], &[], &["0", "1"]));
+    assert_eq!((applied.image, applied.list), (false, false));
+    assert_eq!(applied.modified, [0, 1]);
+    assert_eq!(f.next_started(), 0);
+    assert!(Arc::ptr_eq(&old, f.browser.image()) && f.browser.is_pending());
+    f.gate.open(0);
+    assert!((0..5).any(|_| f.wait()));
+    assert!(!Arc::ptr_eq(&old, f.browser.image()));
+    f.browser.drawn();
+    assert_eq!(f.next_started(), 1);
+}
+
+#[test]
+fn a_file_changing_while_it_is_decoded_is_decoded_again() {
+    let mut f = browsed(9);
+    f.started();
+    f.close(&[8]);
+    f.browser.navigate(Nav::Last);
+    assert_eq!(f.next_started(), 8);
+    f.browser.apply(&changes(&[], &[], &[], &["8"]));
+    f.gate.open(8);
+    assert_eq!(f.next_started(), 8);
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert_eq!(f.browser.name(), "8");
+    assert!(f.browser.stale.is_empty());
+}
+
+#[test]
+fn leaving_a_changed_image_before_it_is_reloaded_forgets_the_old_one() {
+    let mut f = browsed(3);
+    f.close(&[0]);
+    f.browser.apply(&changes(&[], &[], &[], &["0"]));
+    assert!(f.browser.navigate(Nav::Next));
+    assert!(f.browser.cache.get(0).is_none() && !f.browser.outdated);
+    f.gate.open(0);
+    assert!(!f.browser.is_pending());
+    assert_eq!(f.go(Nav::Previous), 0);
+}
+
+#[test]
+fn an_image_that_cannot_be_reloaded_stays() {
+    let mut f = browsed(2);
+    let old = f.browser.image().clone();
+    // The fake decoder goes by the name.
+    f.browser.paths[0] = "0-bad".into();
+    f.browser.reload(0);
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert!(Arc::ptr_eq(&old, f.browser.image()));
+    assert!(f.browser.take_notice().is_some() && f.browser.is_bad(0));
+}
+
+#[test]
+fn dropped_files_stay_away_but_those_a_command_renamed_come_back() {
+    let mut f = browsed(5);
+    f.browser.remove(&[1]);
+    f.browser.vanish(&[2]);
+    assert!(f.browser.known_names().contains(&"1".into()));
+    f.browser
+        .apply(&changes(&[], &[], &[("1", "6"), ("2", "7")], &["1"]));
+    assert_eq!(listed(&f.browser), ["0", "3", "4", "7"]);
+}
+
+#[test]
+fn only_a_browsed_folder_gets_new_files() {
+    let mut f = fixture(2, &[], ROOMY, 1);
+    assert_eq!(f.browser.watched(), Some(".".into()));
+    f.browser.apply(&changes(&["5"], &[], &[("1", "4")], &[]));
+    assert_eq!(listed(&f.browser), ["0", "4"]);
+    let two = fixture_of(vec!["1".into()], ROOMY, 1);
+    assert!(two.browser.watched().is_some());
+}
+
+#[test]
+fn alternate_goes_back_and_forth() {
+    let mut f = browsed(6);
+    assert!(!f.browser.alternate());
+    f.go(Nav::At(4));
+    f.browser.alternate();
+    assert_eq!(f.browser.position(), 0);
+    f.browser.alternate();
+    assert_eq!(f.browser.position(), 4);
+}
+
+#[test]
+fn changes_in_the_gallery_reach_the_viewer_when_it_is_back() {
+    let mut f = browsed(4);
+    f.browser.enter_gallery();
+    f.browser.reorder(Model::cut);
+    f.browser.apply(&changes(&["7"], &["0"], &[], &["2"]));
+    assert!(f.browser.order().cut_ids().is_empty());
+    assert_eq!(listed(&f.browser), ["1", "2", "3", "7"]);
+    f.browser.leave_gallery();
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert_eq!(f.browser.name(), "1");
+}
