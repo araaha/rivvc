@@ -84,8 +84,10 @@ background = "folder"
 # page-pan DIR,
 # zoom-in, zoom-out, actual-size, center, scale MODE, rotate-left,
 # rotate-right, flip-horizontal, flip-vertical, toggle-antialiasing,
-# toggle-fullscreen, toggle-bar, cancel, quit, none and
-# exec COMMAND. DIR is left, down, up or right.
+# toggle-checkerboard, toggle-fullscreen, toggle-bar, slideshow (start or stop),
+# reload (read the file again), alternate (back to the image shown before),
+# toggle-animation (pause or play), frame-next, frame-previous (both pause),
+# cancel, quit, none and exec COMMAND. DIR is left, down, up or right.
 #
 # exec runs the command directly, never through a shell. {file} is the current
 # file, and a word {files} is each marked file, or the current one. It is
@@ -109,9 +111,6 @@ background = "folder"
 # paste-before (cancel puts back what is cut), sort (back to natural order), undo
 # and redo. The order of a folder is saved, never in the folder itself.
 # write-order renames the images to 001.jpg, 002.png and so on, after asking.
-#
-# Not implemented yet (they do nothing): slideshow, reload, alternate,
-# toggle-checkerboard, toggle-animation, frame-next, frame-previous.
 [keys]
 # Milliseconds an ambiguous sequence waits for its next key.
 timeout = 1000

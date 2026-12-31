@@ -79,6 +79,7 @@ fn reads_every_setting() {
 background = "#01020304"
 scale = "width"
 font = { family = "Mono", size = 10.5 }
+viewer = { checkerboard = true, slideshow_delay = 86400 }
 [bar]
 visible = false
 position = "top"
@@ -103,6 +104,8 @@ viewer = { "zz" = "quit", "q" = "" }
     assert_eq!(warnings, []);
     assert_eq!(config.background, 0x0401_0203);
     assert_eq!(config.scale, ScaleMode::Width);
+    assert!(config.viewer.checkerboard);
+    assert_eq!(config.viewer.slideshow_delay, 86_400);
     assert_eq!(config.font.family, "Mono");
     assert_eq!(config.font.size, 10.5);
     let bar = &config.bar;
@@ -158,6 +161,9 @@ fn bad_items_keep_their_default() {
         "background = \"#ééé\"",
         "scale = \"Fit\"",
         "scale = true",
+        "viewer.checkerboard = 1",
+        "viewer.slideshow_delay = 0",
+        "viewer.slideshow_delay = 86401",
         "font = 1",
         "font.family = \"\"",
         "font.family = \"a\\u0000\"",

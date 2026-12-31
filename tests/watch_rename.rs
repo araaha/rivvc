@@ -549,21 +549,30 @@ fn paused(n: usize, call: Call, concurrent: bool) -> (Folder, Vec<Rename>, Watch
     (f, done, w, batches)
 }
 
-/// Sleeps before every move, as a slow disk or network share would.
-fn crawling(n: usize, concurrent: bool) -> (Folder, Vec<Rename>, Watcher, Vec<Changes>) {
+/// Sleeps before every move, as a slow disk or network share would. The last
+/// value tells whether it kept well within the watcher's limits for renames,
+/// 2 s without a move and 10 s in all.
+fn crawling(n: usize, concurrent: bool) -> (Folder, Vec<Rename>, Watcher, Vec<Changes>, bool) {
     let f = Folder::new(&shuffled(n));
     let done = f.plan();
     let w = f.watch();
-    let ((), w, batches) = observe(w, concurrent, || {
+    let (steady, w, batches) = observe(w, concurrent, || {
         let mut t = Traced::start(&f.dir, &f.order);
         let start = Instant::now();
+        let (mut last, mut stall) = (start, Duration::ZERO);
         let pause = LONG * 2 / (2 * n as u32);
-        t.run_to(Call::End, &mut 0, |_| thread::sleep(pause));
+        t.run_to(Call::End, &mut 0, |_| {
+            thread::sleep(pause);
+            stall = stall.max(last.elapsed());
+            last = Instant::now();
+        });
         assert!(start.elapsed() > LONG);
         t.resume();
+        stall.max(last.elapsed()) < Duration::from_secs(1)
+            && start.elapsed() < Duration::from_secs(8)
     });
     assert_eq!(visible(&f.dir), f.after(&done), "contents and inodes");
-    (f, done, w, batches)
+    (f, done, w, batches, steady)
 }
 
 /// However long it takes, a caller that reads only afterwards sees renames.
@@ -574,7 +583,7 @@ fn slow_rename_read_afterwards() {
         assert_eq!(batches.len(), 1, "{what}");
         assert_plain(&f, &done, &batches, &mut w);
     }
-    let (f, done, mut w, batches) = crawling(200, false);
+    let (f, done, mut w, batches, _) = crawling(200, false);
     assert_plain(&f, &done, &batches, &mut w);
 }
 
@@ -599,7 +608,7 @@ fn slow_rename_read_concurrently_still_adds_up() {
         }
         Model::check(&f.before, &batches, &f.dir, &mut w);
     }
-    let (f, _, mut w, batches) = crawling(300, true);
+    let (f, _, mut w, batches, _) = crawling(300, true);
     println!(
         "crawling: {} batches, [added, removed, renamed, modified] = {:?}",
         batches.len(),
@@ -619,8 +628,13 @@ fn paused_rename_is_reported_as_renames() {
 
 #[test]
 fn crawling_rename_is_reported_as_renames() {
-    let (f, done, mut w, batches) = crawling(300, true);
-    assert_plain(&f, &done, &batches, &mut w);
+    when_fast("crawling", || {
+        let (f, done, mut w, batches, steady) = crawling(300, true);
+        if steady {
+            assert_plain(&f, &done, &batches, &mut w);
+        }
+        steady
+    });
 }
 
 // ---- watcher started mid-rename ----

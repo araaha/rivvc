@@ -1,6 +1,7 @@
 # rivvc
 
-A fast image viewer for Wayland: PNG, JPEG, GIF (first frame) and WebP.
+A fast image viewer for Wayland: PNG, JPEG, GIF, WebP, AVIF, JPEG XL and SVG,
+animations included.
 
 ## Build
 
@@ -9,6 +10,9 @@ libjpeg-turbo and libwebp with their development files.
 
     cargo build --release
 
+AVIF, JPEG XL and SVG need libavif, libjxl and librsvg (with cairo) when such a
+file is opened; without them, only those files cannot be shown.
+
 ## Usage
 
     rivvc [-g|--gallery] [--] <file|directory>...
@@ -16,6 +20,11 @@ libjpeg-turbo and libwebp with their development files.
 Files are shown in the order given; a directory stands for its files in natural
 order. A left click on the left or right third of the window goes back or on,
 the wheel zooms at the pointer and the middle button drags.
+
+The folder is followed as it changes: new files appear, deleted ones go, renamed
+ones keep their place in an order of your own, and an image that is written
+again is reloaded. New files only appear if you opened the directory, or a file
+in it with `adjacent = true`.
 
 ## Gallery
 
@@ -110,6 +119,12 @@ Then, or if any key binding in it cannot be used, nothing is bound to `exec`,
 | `,` / `.` | rotate left / right |
 | `H` / `V` | flip horizontally / vertically |
 | `a` | antialiasing |
+| `A` | squares behind transparent parts |
+| `s` | start or stop the slideshow |
+| `Ctrl+Space`, `Ctrl+a` | pause or play the animation |
+| `Ctrl+n` / `Ctrl+p` | next / previous frame |
+| `r` | read the file again |
+| `Ctrl+6` | back to the image shown before |
 | `f` | fullscreen |
 | `Ctrl+s` | status bar |
 | `X` | run `garbage put` on the marked files, or this one (moves them to the trash) |
