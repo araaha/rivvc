@@ -47,3 +47,7 @@ with the defaults.
 | `X` | run `garbage put` on the file (moves it to the trash) |
 
 A count before a key repeats it: `5n`, `10l`, `3=`; `5G` goes to the fifth file.
+
+## License
+
+[MIT](LICENSE)
