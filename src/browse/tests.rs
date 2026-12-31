@@ -84,7 +84,7 @@ fn fixture(count: usize, bad: &[usize], budget: usize, limit: usize) -> Fixture 
 }
 
 fn fixture_of(paths: Vec<PathBuf>, budget: usize, limit: usize) -> Fixture {
-    let opened = open_paths(paths, 0, fake).unwrap();
+    let opened = open_paths(paths, 0, fake_opening).unwrap();
     let gate = Arc::new(Gate::default());
     let (tx, started) = mpsc::channel();
     // The "file" holds its own name.
@@ -188,8 +188,8 @@ fn opening_skips_broken_files() {
     assert_eq!(f.browser.position(), 2);
     assert_eq!(f.browser.bad, [true, true, false, false]);
     assert_eq!(f.browser.name(), "2");
-    assert!(open_paths(vec!["0-bad".into()], 0, fake).is_none());
-    assert!(open_paths(Vec::new(), 0, fake).is_none());
+    assert!(open_paths(vec!["0-bad".into()], 0, fake_opening).is_none());
+    assert!(open_paths(Vec::new(), 0, fake_opening).is_none());
 }
 
 #[test]
@@ -710,6 +710,66 @@ fn removing_the_shown_file_shows_an_on_demand_one() {
     assert_eq!(f.browser.path(), Path::new("1-svg"));
 }
 
+/// `fake`, refusing what is decoded on demand only unless asked for.
+fn fake_opening(path: &Path, asked: bool) -> Result<Image, DecodeError> {
+    if !asked && path.to_str().unwrap().ends_with("-svg") {
+        return Err(DecodeError::OnDemand(decode::Format::Svg));
+    }
+    fake(path)
+}
+
+#[test]
+fn a_broken_start_file_does_not_open_an_on_demand_one() {
+    let opened = open_paths(named(&["0-bad", "1-svg", "2"]), 0, fake_opening).unwrap();
+    assert_eq!((opened.index, opened.bad), (2, vec![true, false, false]));
+    // Neither does going round to the start of the folder.
+    assert!(open_paths(named(&["0-svg", "1-bad"]), 1, fake_opening).is_none());
+    // The start itself is what was asked for.
+    let opened = open_paths(named(&["0", "1-svg"]), 1, fake_opening).unwrap();
+    assert_eq!(opened.index, 1);
+}
+
+#[test]
+fn going_on_from_a_broken_file_does_not_render_an_on_demand_one() {
+    // Whether or not the on-demand file has been seen before.
+    for seen in [false, true] {
+        let mut f = fixture_of(named(&["0", "1-bad", "2-svg", "3"]), ROOMY, 1);
+        if seen {
+            f.browser.on_demand.insert(2);
+        }
+        assert_eq!(f.go(Nav::Next), 3);
+        assert_eq!(f.started(), [1, 3]);
+        assert!(!f.browser.bad[2]);
+        assert_eq!(f.go(Nav::Previous), 2);
+        assert_eq!(f.started(), [2]);
+    }
+}
+
+#[test]
+fn an_on_demand_file_behind_a_broken_one_takes_another_move() {
+    for nav in [Nav::Next, Nav::Last, Nav::At(2)] {
+        let mut f = fixture_of(named(&["0", "1-svg", "2-bad"]), ROOMY, 1);
+        if nav == Nav::Next {
+            f = fixture_of(named(&["0", "1-bad", "2-svg"]), ROOMY, 1);
+        }
+        assert_eq!(f.go(nav), 0, "{nav:?}");
+        assert!(!f.started().iter().any(|&i| i != 1 && i != 2));
+        let svg = if nav == Nav::Next { 2 } else { 1 };
+        assert!(!f.browser.bad[svg] && f.cached() == [0], "{nav:?}");
+        assert_eq!(f.go(nav), svg, "{nav:?}");
+    }
+}
+
+#[test]
+fn going_on_shows_an_on_demand_image_that_is_still_cached() {
+    let mut f = fixture_of(named(&["0", "1-svg", "2-bad"]), ROOMY, 1);
+    assert_eq!(f.go(Nav::Next), 1);
+    assert_eq!(f.go(Nav::Previous), 0);
+    f.started();
+    assert_eq!(f.go(Nav::Last), 1);
+    assert_eq!(f.started(), [2]);
+}
+
 #[test]
 fn opened_and_navigated_svg_files_are_rendered() {
     let dir = std::env::temp_dir().join(format!("rivvc-browse-svg-{}", std::process::id()));
@@ -834,7 +894,7 @@ fn rushing_through_mixed_folders_renders_only_what_is_gone_to() {
                 })
             },
         };
-        let opened = open_paths(paths.clone(), 0, decode::decode_opened_file).unwrap();
+        let opened = open_paths(paths.clone(), 0, open_file).unwrap();
         let mut browser = Browser::build(opened, loader, budget, limit).unwrap();
         let mut gone_to = HashSet::new();
         let note = |b: &Browser, gone_to: &mut HashSet<usize>| {
