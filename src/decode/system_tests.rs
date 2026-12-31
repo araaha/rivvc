@@ -732,6 +732,32 @@ fn svg_is_rendered_only_when_asked_for() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn svgz_with_a_header_longer_than_the_scan_is_recognised() {
+    if !installed(SVGZ_QUAD) {
+        return;
+    }
+    // With a file name, which has no length limit.
+    let padded = |gz: &[u8]| {
+        assert_eq!(gz[3], 0, "no optional fields yet");
+        let mut out = gz[..10].to_vec();
+        out[3] = 8;
+        out.resize(10 + 2 * sniff::SVG_SCAN, b'a');
+        out.push(0);
+        out.extend(&gz[10..]);
+        out
+    };
+    let path = std::env::temp_dir().join(format!("rivvc-padded-{}", std::process::id()));
+    for (data, want) in [(padded(SVGZ_QUAD), true), (padded(GZ_TEXT), false)] {
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(is_svg(&data), want);
+        assert_eq!(is_svg_file(&path).unwrap(), want);
+        let refused = matches!(decode_bytes(&data), Err(DecodeError::OnDemand(_)));
+        assert_eq!(refused, want);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// Memory is set aside going by the probe, so whatever decodes must have been
 /// probed, at no less than the size it comes out at.
 #[test]

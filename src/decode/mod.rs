@@ -95,10 +95,17 @@ pub fn is_svg(data: &[u8]) -> bool {
 
 /// [`is_svg`] for a file, reading only as much of its start as it takes.
 pub fn is_svg_file(path: &Path) -> Result<bool, DecodeError> {
-    let (file, _) = open_file(path)?;
+    let (mut file, _) = open_file(path)?;
     let mut start = Vec::new();
-    file.take(sniff::SVG_SCAN as u64).read_to_end(&mut start)?;
-    Ok(is_svg(&start))
+    let scan = sniff::SVG_SCAN as u64;
+    (&mut file).take(scan).read_to_end(&mut start)?;
+    let svg = is_svg(&start);
+    // A long gzip header can leave the document itself beyond the scan.
+    if !svg && start.len() == sniff::SVG_SCAN && start.starts_with(b"\x1f\x8b") {
+        file.take(MAX_FILE_SIZE).read_to_end(&mut start)?;
+        return Ok(is_svg(&start));
+    }
+    Ok(svg)
 }
 
 /// Reads and decodes a file the user has asked to see, SVG included.
