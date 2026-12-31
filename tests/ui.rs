@@ -104,6 +104,12 @@ fn counts_and_sequences() {
         typed(&mut engine, &config, gallery, "gg"),
         [hit(Action::First, None)]
     );
+    // In the viewer too, where a single `g` does nothing.
+    assert!(typed(&mut engine, &config, Mode::Viewer, "g").is_empty());
+    assert_eq!(
+        typed(&mut engine, &config, Mode::Viewer, "g"),
+        [hit(Action::First, None)]
+    );
 }
 
 #[test]
@@ -134,6 +140,7 @@ fn ambiguity_timeout_uses_the_configured_time() {
         [keys]
         timeout = 250
         [keys.viewer]
+        "g" = "first"
         "gm" = "reload"
         "#,
     );

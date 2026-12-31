@@ -350,8 +350,10 @@ impl App {
             Action::Move(Direction::Right) => self.step(signed),
             Action::Move(Direction::Up) => self.move_cursor(|l, at| l.move_rows(at, -signed)),
             Action::Move(Direction::Down) => self.move_cursor(|l, at| l.move_rows(at, signed)),
-            Action::PageUp => self.turn_page(-signed),
-            Action::PageDown => self.turn_page(signed),
+            Action::PageUp => self.turn_page(|l, at| l.move_pages(at, -signed)),
+            Action::PageDown => self.turn_page(|l, at| l.move_pages(at, signed)),
+            Action::HalfPageUp => self.turn_page(|l, at| l.move_half_pages(at, -signed)),
+            Action::HalfPageDown => self.turn_page(|l, at| l.move_half_pages(at, signed)),
             Action::Next => self.step(signed),
             Action::Previous => self.step(-signed),
             Action::Skip(n) => self.step((n as isize).saturating_mul(signed)),
@@ -414,10 +416,10 @@ impl App {
 
     /// Moves the cursor and the grid together, so that it stays where it is on
     /// screen.
-    fn turn_page(&mut self, pages: isize) {
+    fn turn_page(&mut self, to: impl FnOnce(&Layout, usize) -> usize) {
         let mut moved = 0;
         self.move_cursor(|layout, at| {
-            let to = layout.move_pages(at, pages);
+            let to = to(layout, at);
             moved = layout.cell_rect(to).y - layout.cell_rect(at).y;
             to
         });

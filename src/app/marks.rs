@@ -95,6 +95,7 @@ impl App {
             return;
         }
         // Any other change to the marks ends the selection, keeping it.
+        let selecting = order.is_visual();
         order.end_visual(true);
         match action {
             Action::ToggleMark => {
@@ -113,21 +114,22 @@ impl App {
             }
             // The next file is not on screen yet, so this one is still.
             Action::MarkNext | Action::UnmarkPrevious if !pending => {
-                let mark = *action == Action::MarkNext;
+                let forward = *action == Action::MarkNext;
                 let n = times.min(len);
                 for i in 0..n {
                     // Unmarking undoes marking: it goes back first.
-                    let p = if mark {
+                    let p = if forward {
                         Some(at + i).filter(|&p| p < len)
                     } else {
                         at.checked_sub(i + 1)
                     };
                     if let Some(p) = p {
-                        order.set_mark(p, mark);
+                        let marked = order.is_marked(order.ids()[p]);
+                        order.set_mark(p, forward && (selecting || !marked));
                         order.set_anchor(p);
                     }
                 }
-                let by = if mark { n as isize } else { -(n as isize) };
+                let by = if forward { n as isize } else { -(n as isize) };
                 if gallery {
                     self.step(by);
                 } else {

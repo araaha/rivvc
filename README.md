@@ -55,6 +55,7 @@ keyboard only:
 |---|---|
 | `h` `j` `k` `l`, arrows | move |
 | `Ctrl+j` / `Ctrl+k`, with arrows too | a page down / up |
+| `Ctrl+d` / `Ctrl+u` | half a page down / up |
 | `gg` / `G` | first / last |
 | `=` / `-` (also keypad) | larger / smaller thumbnails |
 | `Enter` | view the image |
@@ -97,11 +98,11 @@ marked, and the gallery outlines them.
 | Keys | What they do |
 |---|---|
 | `m` | mark or unmark the file |
-| `Tab` / `Shift+Tab` | mark and go on / go back and unmark |
+| `Tab` / `Shift+Tab` | mark, or unmark if marked, and go on / go back and unmark |
 | `M` | mark everything from the last file marked or unmarked with these to this one |
 | `v` | visual selection: mark from here to wherever you go; `v` again keeps it, `Esc` undoes it |
 | `Ctrl+m` | invert the marks |
-| `Ctrl+u` | unmark all |
+| `U` | unmark all; `Ctrl+u` too in the viewer |
 | `N` | next marked file; `]m` too in the gallery |
 | `P` | previous marked file in the viewer; `[m` in the gallery |
 | `D` | remove the marked files, or this one, from the list; nothing happens on disk |
@@ -127,7 +128,7 @@ Then, or if any key binding in it cannot be used, nothing is bound to `exec`,
 |---|---|
 | `q` | quit |
 | `n` `<Space>` / `p` `<BS>` | next / previous |
-| `g` / `G` | first / last |
+| `gg` / `G` | first / last |
 | `]` / `[` | ten on / back |
 | `h` `j` `k` `l`, arrows | pan |
 | the same with Ctrl | pan by a page |

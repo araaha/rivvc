@@ -5,7 +5,7 @@
 //!
 //! | Argument | Actions |
 //! |---|---|
-//! | none | `next`, `previous`, `first`, `last`, `zoom-in`, `zoom-out`, `actual-size`, `center`, `rotate-left`, `rotate-right`, `flip-horizontal`, `flip-vertical`, `toggle-antialiasing`, `toggle-checkerboard`, `toggle-fullscreen`, `toggle-animation`, `frame-next`, `frame-previous`, `slideshow`, `alternate`, `reload`, `remove`, `quit`, `print-quit`, `cancel`, `toggle-bar`, `page-up`, `page-down`, `thumb-larger`, `thumb-smaller`, `toggle-mark`, `mark-next`, `unmark-previous`, `mark-range`, `invert-marks`, `unmark-all`, `next-marked`, `previous-marked`, `visual-select`, `cut`, `paste-after`, `paste-before`, `move-to-position`, `move-to-start`, `move-to-end`, `undo`, `redo`, `sort`, `write-order` |
+//! | none | `next`, `previous`, `first`, `last`, `zoom-in`, `zoom-out`, `actual-size`, `center`, `rotate-left`, `rotate-right`, `flip-horizontal`, `flip-vertical`, `toggle-antialiasing`, `toggle-checkerboard`, `toggle-fullscreen`, `toggle-animation`, `frame-next`, `frame-previous`, `slideshow`, `alternate`, `reload`, `remove`, `quit`, `print-quit`, `cancel`, `toggle-bar`, `page-up`, `page-down`, `half-page-up`, `half-page-down`, `thumb-larger`, `thumb-smaller`, `toggle-mark`, `mark-next`, `unmark-previous`, `mark-range`, `invert-marks`, `unmark-all`, `next-marked`, `previous-marked`, `visual-select`, `cut`, `paste-after`, `paste-before`, `move-to-position`, `move-to-start`, `move-to-end`, `undo`, `redo`, `sort`, `write-order` |
 //! | integer | `skip` |
 //! | `left`, `down`, `up`, `right` | `pan`, `page-pan`, `move`, `nudge` |
 //! | `optimal`, `fit`, `fill`, `width`, `height` | `scale` |
@@ -108,10 +108,12 @@ pub enum Action {
     Move(Direction),
     PageUp,
     PageDown,
+    HalfPageUp,
+    HalfPageDown,
     ThumbLarger,
     ThumbSmaller,
     ToggleMark,
-    /// Mark and step right.
+    /// Mark, or unmark if marked, and step right.
     MarkNext,
     /// Unmark and step left.
     UnmarkPrevious,
@@ -148,6 +150,8 @@ impl Action {
                     | Self::Move(_)
                     | Self::PageUp
                     | Self::PageDown
+                    | Self::HalfPageUp
+                    | Self::HalfPageDown
                     | Self::Nudge(_)
                     | Self::Undo
                     | Self::Redo
@@ -217,6 +221,8 @@ impl Action {
             "move" => Self::Move(args.direction()?),
             "page-up" => Self::PageUp,
             "page-down" => Self::PageDown,
+            "half-page-up" => Self::HalfPageUp,
+            "half-page-down" => Self::HalfPageDown,
             "thumb-larger" => Self::ThumbLarger,
             "thumb-smaller" => Self::ThumbSmaller,
             "toggle-mark" => Self::ToggleMark,

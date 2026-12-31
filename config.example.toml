@@ -81,8 +81,8 @@ background = "folder"
 # zooms three steps and 5G goes to the fifth file.
 #
 # Actions: next, previous, first, last, skip N, mode viewer, mode gallery,
-# move DIR, page-up, page-down, thumb-larger, thumb-smaller, pan DIR,
-# page-pan DIR,
+# move DIR, page-up, page-down, half-page-up, half-page-down, thumb-larger,
+# thumb-smaller, pan DIR, page-pan DIR,
 # zoom-in, zoom-out, actual-size, center, scale MODE, rotate-left,
 # rotate-right, flip-horizontal, flip-vertical, toggle-antialiasing,
 # toggle-checkerboard, toggle-fullscreen, toggle-bar, slideshow (start or stop),
@@ -99,8 +99,8 @@ background = "folder"
 # Then, or if any binding here cannot be used, nothing is bound to exec, "X"
 # included.
 #
-# Marks: toggle-mark, mark-next (mark and go on), unmark-previous (go back and
-# unmark; both take a count), mark-range (from the last file so marked to here),
+# Marks: toggle-mark, mark-next (mark, or unmark if marked, and go on),
+# unmark-previous (go back and unmark; both take a count), mark-range (from the last file so marked to here),
 # invert-marks, unmark-all, next-marked, previous-marked, and visual-select,
 # which marks all from here to wherever you go; again keeps that, cancel undoes
 # it. remove takes the marked files, or the current one, off the list, never off
@@ -123,7 +123,7 @@ timeout = 1000
 "f" = "toggle-fullscreen"
 "<C-s>" = "toggle-bar"
 "X" = "exec garbage put -q -- {files}"
-"g" = "first"
+"gg" = "first"
 "G" = "last"
 "r" = "reload"
 "D" = "remove"
@@ -133,6 +133,7 @@ timeout = 1000
 "m" = "toggle-mark"
 "M" = "mark-range"
 "<C-m>" = "invert-marks"
+"U" = "unmark-all"
 "<C-u>" = "unmark-all"
 "N" = "next-marked"
 "P" = "previous-marked"
@@ -200,7 +201,7 @@ timeout = 1000
 "m" = "toggle-mark"
 "M" = "mark-range"
 "<C-m>" = "invert-marks"
-"<C-u>" = "unmark-all"
+"U" = "unmark-all"
 "N" = "next-marked"
 "[m" = "previous-marked"
 "]m" = "next-marked"
@@ -216,6 +217,8 @@ timeout = 1000
 "<C-Down>" = "page-down"
 "<C-k>" = "page-up"
 "<C-Up>" = "page-up"
+"<C-d>" = "half-page-down"
+"<C-u>" = "half-page-up"
 "=" = "thumb-larger"
 "<KPAdd>" = "thumb-larger"
 "-" = "thumb-smaller"

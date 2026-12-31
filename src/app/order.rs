@@ -305,6 +305,8 @@ impl App {
                 Action::Move(_)
                     | Action::PageUp
                     | Action::PageDown
+                    | Action::HalfPageUp
+                    | Action::HalfPageDown
                     | Action::ThumbLarger
                     | Action::ThumbSmaller
                     | Action::ToggleFullscreen

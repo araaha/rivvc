@@ -55,8 +55,9 @@
 //!
 //! A binding that is a prefix of longer ones waits for `[keys] timeout` before
 //! it acts. This includes the defaults: `"g"` in the gallery waits while `gg`,
-//! `gm`, `gH` and `gL` remain, and so does `"["` with `"[m"`. To make it act at
-//! once, set the longer ones to `"none"`.
+//! `gm`, `gH`, `gL` and `gs` remain, and in the viewer while `gg` does; so does
+//! `"["` in the gallery with `"[m"`. To make it act at once, set the longer ones
+//! to `"none"`.
 
 use std::env;
 use std::ffi::OsString;
