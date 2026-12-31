@@ -540,6 +540,25 @@ fn overflow_lists_again() {
     assert_eq!(batch(&mut w), renamed(&[("c", "a")]));
 }
 
+#[test]
+fn overflow_is_not_held_back_by_parked_files() {
+    let t = Tmp::new();
+    t.write("a", "1");
+    let mut w = t.watch();
+    t.mv("a", ".a");
+    assert_eq!(next(&mut w, Duration::from_millis(150)), None);
+    assert_eq!(w.parked, 1);
+    let record = [u32::MAX, libc::IN_Q_OVERFLOW, 0, 0].map(u32::to_ne_bytes);
+    w.process(&record.concat());
+    // The timer is armed anew by the next read.
+    assert_eq!(w.read().unwrap(), None);
+    let want = Changes {
+        rescan: true,
+        ..removed(&["a"])
+    };
+    assert_eq!(next(&mut w, PARKED_QUIET / 2), Some(want));
+}
+
 /// An overflow that only the drain after stat'ing sees must not be flushed.
 #[test]
 fn overflow_while_stating_lists_again() {

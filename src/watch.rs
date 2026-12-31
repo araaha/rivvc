@@ -466,7 +466,11 @@ impl Watcher {
         let Some((first, last)) = self.since else {
             return Ok(None);
         };
-        let wait = if self.parked > 0 {
+        // After lost events the folder is listed again, so there is no point
+        // in waiting for any particular one.
+        let wait = if self.overflow {
+            QUIET
+        } else if self.parked > 0 {
             PARKED_QUIET
         } else if !self.moving.is_empty() {
             UNPAIRED
@@ -511,7 +515,7 @@ impl Watcher {
 
     /// Longest the pending changes may be held back.
     fn latency(&self) -> Duration {
-        if self.parked > 0 {
+        if self.parked > 0 && !self.overflow {
             PARKED_LATENCY
         } else {
             MAX_LATENCY
