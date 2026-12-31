@@ -367,6 +367,8 @@ enum Work {
     Load {
         /// Whether the pixels are wanted, or only the disk cache filled.
         pixels: bool,
+        /// Whether the thumbnail had been made when this was picked.
+        stored: bool,
     },
     Offer(Arc<Image>, Stamp),
 }
@@ -522,7 +524,10 @@ impl State {
                 path: slot.path.clone(),
                 generation: slot.generation,
                 background,
-                work: Work::Load { pixels },
+                work: Work::Load {
+                    pixels,
+                    stored: slot.stored,
+                },
             });
         }
         None
@@ -667,6 +672,7 @@ impl Shared {
                     (slot.stored, slot.stale) = (true, 0);
                     // Offered after being opened.
                     slot.on_demand = None;
+                    state.batch.on_demand.retain(|&id| id != job.id);
                 }
                 // The key matches the contents even if the result is stale.
                 return new.then_some((img, stamp));
@@ -689,6 +695,13 @@ impl Shared {
                 self.signal();
             }
             Outcome::OnDemand(stamp) if current => {
+                // A load picked before an offered image became the thumbnail
+                // has nothing to say any more.
+                let resident = state.memory.contains_key(&job.id);
+                let before = matches!(job.work, Work::Load { stored: false, .. });
+                if resident || before && state.slot_of(job).is_some_and(|s| s.stored) {
+                    return None;
+                }
                 if let Some(slot) = state.slot_of(job) {
                     slot.on_demand = Some(stamp);
                 }
@@ -709,7 +722,7 @@ impl Shared {
                     Outcome::Stale
                 };
             }
-            Work::Load { pixels } => *pixels,
+            Work::Load { pixels, .. } => *pixels,
         };
         let stamp = match Stamp::of(&job.path) {
             Ok(stamp) => stamp,
@@ -1132,6 +1145,59 @@ mod tests {
             state.release(&job);
         }
         assert_eq!(picked, 1 + STALE_RETRIES);
+    }
+
+    fn shared() -> Shared {
+        Shared {
+            state: Mutex::new(state(0)),
+            work: Condvar::new(),
+            write_work: Condvar::new(),
+            decodes: DecodeBudget::new(1),
+            event: OpenOptions::new().write(true).open("/dev/null").unwrap(),
+            disk: None,
+        }
+    }
+
+    #[test]
+    fn a_late_refusal_does_not_override_an_offered_thumbnail() {
+        let shared = shared();
+        let stamp = Stamp::of(Path::new("/dev/null")).unwrap();
+        let image = Arc::new(Image {
+            width: 1,
+            height: 1,
+            pixels: vec![0],
+            opaque: false,
+        });
+        for refusal_first in [false, true] {
+            let mut state = state(1);
+            state.view.visible = 0..1;
+            state.replan();
+            let load = state.pick(false).unwrap();
+            state.offers.push_back((0, image.clone(), stamp));
+            let offer = state.pick(false).unwrap();
+            let thumb = Outcome::Thumb(image.clone(), stamp, true);
+            if refusal_first {
+                shared.deliver(&mut state, &load, Outcome::OnDemand(stamp));
+                shared.deliver(&mut state, &offer, thumb);
+            } else {
+                shared.deliver(&mut state, &offer, thumb);
+                shared.deliver(&mut state, &load, Outcome::OnDemand(stamp));
+            }
+            state.release(&load);
+            assert_eq!(state.items[0].on_demand, None, "{refusal_first}");
+            assert!(state.batch.on_demand.is_empty(), "{refusal_first}");
+            assert_eq!(state.batch.ready.len(), 1);
+
+            // Once evicted, and with no copy on disk, the refusal is all there
+            // is: it must be recorded, or the cell is loaded for ever.
+            state.forget(0);
+            state.replan();
+            let load = state.pick(false).unwrap();
+            shared.deliver(&mut state, &load, Outcome::OnDemand(stamp));
+            assert!(!state.release(&load));
+            assert_eq!(state.items[0].on_demand, Some(stamp));
+            assert_eq!(state.batch.on_demand, [0]);
+        }
     }
 
     #[test]
