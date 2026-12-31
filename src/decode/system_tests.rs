@@ -596,7 +596,24 @@ fn threads_stay_bounded() {
     }
     const CALLERS: usize = 8;
     let cores = threads::cores();
-    let count = || std::fs::read_dir("/proc/self/task").unwrap().count();
+    // A joined thread can stay listed for a while under load, after its share
+    // has been given back, so those that are exiting are not counted.
+    let count = || {
+        const PF_EXITING: u64 = 4;
+        let tasks = std::fs::read_dir("/proc/self/task").unwrap();
+        tasks
+            .filter(|task| {
+                let stat = task.as_ref().unwrap().path().join("stat");
+                // Unreadable once the thread is gone.
+                std::fs::read_to_string(stat).is_ok_and(|stat| {
+                    // The flags are the seventh field after the name.
+                    let fields = stat.rsplit_once(')').unwrap().1;
+                    let flags = fields.split_whitespace().nth(6).unwrap();
+                    flags.parse::<u64>().unwrap() & PF_EXITING == 0
+                })
+            })
+            .count()
+    };
     // The most threads there are while `callers` decode `data` over and over.
     let most = |data: &[u8], callers: usize, decode: &(dyn Fn(&[u8]) + Sync)| {
         thread::scope(|scope| {
