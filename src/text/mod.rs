@@ -375,10 +375,15 @@ impl TextRenderer {
         if self.glyphs.contains_key(&(c, px)) {
             return;
         }
-        let glyph = match self.others.slot(c) {
-            Some(slot) => self.others.render(slot, c, px),
-            None => self.set_px(px).then(|| self.face.render(c)).flatten(),
-        };
+        let mut glyph = None;
+        if let Some(slot) = self.others.slot(c) {
+            glyph = self.others.render(slot, c, px);
+            if glyph.is_none() {
+                self.others.give_up(c);
+            }
+        }
+        // The chosen font's, which is a box if it lacks the character.
+        let glyph = glyph.or_else(|| self.set_px(px).then(|| self.face.render(c)).flatten());
         if self.glyphs.len() >= MAX_GLYPHS {
             self.glyphs.clear();
         }

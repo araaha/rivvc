@@ -97,6 +97,11 @@ impl Fallbacks {
         open.is_some()
     }
 
+    /// For a character that a fallback maps but cannot render.
+    pub fn give_up(&mut self, c: char) {
+        self.chars.insert(c, State::Missing);
+    }
+
     fn open_slot(&self, c: char) -> Option<u8> {
         let i = self.faces.iter().position(|f| f.face.has(c))?;
         Some(i as u8 + 1)
@@ -163,7 +168,7 @@ impl Fallbacks {
     }
 
     /// The slot of the font `id`, opening it if need be, if it really has `c`.
-    fn open(&mut self, id: FontId, c: char) -> Option<u8> {
+    pub(super) fn open(&mut self, id: FontId, c: char) -> Option<u8> {
         let i = match self.faces.iter().position(|f| f.id == id) {
             Some(i) => i,
             None => {

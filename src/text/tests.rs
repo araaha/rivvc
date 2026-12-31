@@ -343,6 +343,49 @@ fn missing_glyphs_come_from_another_font() {
     assert!(r.glyphs[&(c, small)].advance < r.glyphs[&(c, px)].advance);
 }
 
+/// Overwrites every outline of a TrueType font, leaving its character map.
+fn break_outlines(font: &mut [u8]) -> Option<()> {
+    if !font.starts_with(&[0, 1, 0, 0]) {
+        return None;
+    }
+    let tables = u16::from_be_bytes([font[4], font[5]]);
+    let record = font[12..].chunks(16).take(tables.into());
+    let glyf = record.into_iter().find(|r| r.starts_with(b"glyf"))?;
+    let word = |at: usize| u32::from_be_bytes(glyf[at..at + 4].try_into().unwrap()) as usize;
+    let (start, len) = (word(8), word(12));
+    font.get_mut(start..start + len)?.fill(0xff);
+    Some(())
+}
+
+#[test]
+fn a_fallback_that_cannot_render_gives_way_to_the_box() {
+    let Some(mut r) = renderer() else { return };
+    let Ok(found) = fontconfig::find("monospace") else {
+        return;
+    };
+    let mut font = fs::read(&found.path).unwrap();
+    if break_outlines(&mut font).is_none() {
+        eprintln!("skipping: the monospace font has no TrueType outlines");
+        return;
+    }
+    let temp = TempDir::new("broken-outlines");
+    let path = temp.0.join("broken.ttf");
+    fs::write(&path, font).unwrap();
+    // The chosen font has this one, which stands for its box here.
+    let c = 'a';
+    let px = r.px(1.0);
+    let slot = r.others.open((path.into(), 0), c).unwrap();
+    assert!(r.others.render(slot, c, px).is_none());
+    r.others.chars.insert(c, State::Found(slot));
+
+    let width = r.measure("a", px);
+    assert_eq!(r.others.chars[&c], State::Missing);
+    let glyph = &r.glyphs[&(c, px)];
+    assert_eq!(glyph.face, 0);
+    assert!(!glyph.coverage.is_empty());
+    assert_eq!(width, pixels(glyph.advance.into()));
+}
+
 #[test]
 fn characters_no_font_has_are_asked_for_once() {
     let Some(mut r) = renderer() else { return };
