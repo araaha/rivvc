@@ -224,9 +224,9 @@ impl App {
         let image = (!gallery).then(|| browser.image());
         let mut data = BarData {
             mode: match (state.visual, gallery) {
-                (true, _) => "visual",
-                (false, true) => "gallery",
-                (false, false) => "viewer",
+                (true, _) => "VISUAL",
+                (false, true) => "GALLERY",
+                (false, false) => "VIEWER",
             },
             name: &name,
             path: &path,
