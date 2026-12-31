@@ -535,7 +535,7 @@ impl App {
                     let p = shown.picture;
                     let (w, h) = p.size.buffer;
                     let image = (browser.image().width, browser.image().height);
-                    live.sharpen(p.placement, (w, h - p.bar), image, now);
+                    live.sharpen(p.placement, (w, h), image, now);
                 }
             }
             _ => {}

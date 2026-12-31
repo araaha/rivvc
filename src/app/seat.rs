@@ -416,7 +416,7 @@ impl App {
         let (sx, sy) = self.pixel_ratio();
         // Without frames every scroll event stands alone.
         let framed = self.globals.seat.is_some_and(|s| s.version >= 5);
-        // The part of the window the image is in, in buffer pixels.
+        // The part of the window the bar leaves free, in buffer pixels.
         let area = self.shown.as_ref().map_or((0.0, f64::INFINITY), |s| {
             let p = s.picture;
             let top = f64::from(p.top);
@@ -484,11 +484,11 @@ impl App {
                 if args.uint()? == AXIS_VERTICAL {
                     pointer.wheel.axis(fixed(&mut args)?);
                     if !framed {
-                        self.scroll(sx, sy, area.0);
+                        self.scroll(sx, sy);
                     }
                 }
             }
-            event::POINTER_FRAME => self.scroll(sx, sy, area.0),
+            event::POINTER_FRAME => self.scroll(sx, sy),
             event::POINTER_AXIS_STOP => {
                 let _time = args.uint()?;
                 if args.uint()? == AXIS_VERTICAL {
@@ -511,12 +511,12 @@ impl App {
     }
 
     /// Zooms at the pointer by what the wheel moved.
-    fn scroll(&mut self, sx: f64, sy: f64, top: f64) {
+    fn scroll(&mut self, sx: f64, sy: f64) {
         let Some(pointer) = &mut self.pointer else {
             return;
         };
         let steps = pointer.wheel.frame();
-        let (x, y) = (pointer.at.0 * sx, pointer.at.1 * sy - top);
+        let (x, y) = (pointer.at.0 * sx, pointer.at.1 * sy);
         for _ in 0..steps.unsigned_abs() {
             // Scrolling up zooms in.
             if steps < 0 {

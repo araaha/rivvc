@@ -28,6 +28,7 @@ family = "MesloLGS NF"
 # Logical pixels, 4 to 200.
 size = 14
 
+# It goes over the image, and below or above the thumbnails.
 [bar]
 visible = true
 # "top" or "bottom".

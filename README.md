@@ -145,7 +145,7 @@ Then, or if any key binding in it cannot be used, nothing is bound to `exec`,
 | `r` | read the file again |
 | `Ctrl+6` | back to the image shown before |
 | `f` | fullscreen |
-| `Ctrl+s` | status bar |
+| `Ctrl+s` | status bar, which goes over the image |
 | `X` | run `garbage put` on the marked files, or this one (moves them to the trash) |
 
 `X` acts only on what you were shown when you typed it. It does nothing but say

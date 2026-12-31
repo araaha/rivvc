@@ -203,7 +203,8 @@ struct Picture {
     /// `App::live_frame` at the time.
     frame: u64,
     placement: Placement,
-    /// Height of the bar, and where the image area starts, in buffer pixels.
+    /// Height of the bar, and where what it leaves free starts, in buffer
+    /// pixels. It covers the image of the viewer, but not the gallery.
     bar: u32,
     top: u32,
     /// Sampled without filtering until the levels are there.
@@ -1094,8 +1095,8 @@ impl App {
         } else {
             0
         };
-        let area = h - bar;
-        self.view.set_window(w, area);
+        // The bar goes over the image, which so stays put without it.
+        self.view.set_window(w, h);
         let placement = self.view.placement();
         // Filtering a large image down without its levels takes many frames'
         // time. Once it has been seen, changes to the view do without the
@@ -1122,7 +1123,6 @@ impl App {
                 checkerboard: !empty && self.config.viewer.checkerboard,
                 empty,
             },
-            // Until the font arrives, the bar's place is left blank.
             bar: if (bar > 0 || empty) && self.text.is_some() {
                 self.bar_state()
             } else {
@@ -1153,13 +1153,12 @@ impl App {
         let picture = next.picture;
         if buffer.holds != Some(picture) {
             let start = if trace::enabled() { trace::now() } else { 0 };
-            trace!("render start {w}x{area}, scale {scale}/120");
+            trace!("render start {w}x{h}, scale {scale}/120");
             if empty {
                 let bg = self.config.background | 0xff00_0000;
                 buffer.map.pixels_mut().fill(bg);
             } else {
                 let levels = browser.levels().map_or(&[][..], |l| l.as_slice());
-                let from = picture.top as usize * w as usize;
                 let still = || {
                     let place = Placement {
                         antialias: picture.placement.antialias && !picture.rough,
@@ -1169,16 +1168,16 @@ impl App {
                 };
                 // That of another image is stopped before drawing.
                 let live = self.live.as_ref();
-                let live = live.and_then(|l| l.picture(&picture.placement, (w, area)));
+                let live = live.and_then(|l| l.picture(&picture.placement, (w, h)));
                 let (image, levels, place) =
                     live.map_or_else(still, |(image, place)| (image, &[][..], place));
                 self.renderer.render(
                     image,
                     levels,
                     &place,
-                    &mut buffer.map.pixels_mut()[from..],
+                    buffer.map.pixels_mut(),
                     w,
-                    area,
+                    h,
                     Backdrop {
                         // The window itself is opaque.
                         color: self.config.background | 0xff00_0000,
@@ -1190,14 +1189,9 @@ impl App {
             buffer.holds = Some(picture);
             buffer.grid = None;
             trace!(
-                "render end {w}x{area}, {:.3} ms",
+                "render end {w}x{h}, {:.3} ms",
                 (trace::now() - start) as f64 / 1e6
             );
-        }
-        if next.bar.is_none() && bar > 0 {
-            let from = if picture.top == 0 { area } else { 0 };
-            let (from, rows) = (from as usize * w as usize, bar as usize * w as usize);
-            buffer.map.pixels_mut()[from..from + rows].fill(self.config.background | 0xff00_0000);
         }
         // The compositor already has this picture: only the bar differs.
         let bar_only = !empty && self.shown.as_ref().is_some_and(|s| s.picture == picture);
@@ -1220,7 +1214,7 @@ impl App {
             self.set_title();
         }
         let damage = if bar_only {
-            let y = if picture.top == 0 { area } else { 0 };
+            let y = if picture.top == 0 { h - bar } else { 0 };
             Damage::rows(y as i32, bar as i32)
         } else {
             Damage::ALL
