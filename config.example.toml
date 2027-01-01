@@ -81,8 +81,8 @@ background = "folder"
 # zooms three steps and 5G goes to the fifth file.
 #
 # Actions: next, previous, first, last, skip N, mode viewer, mode gallery,
-# move DIR, page-up, page-down, half-page-up, half-page-down, thumb-larger,
-# thumb-smaller, pan DIR, page-pan DIR,
+# move DIR, page-up, page-down, half-page-up, half-page-down, row-start,
+# row-end, thumb-larger, thumb-smaller, pan DIR, page-pan DIR,
 # zoom-in, zoom-out, actual-size, center, scale MODE, rotate-left,
 # rotate-right, flip-horizontal, flip-vertical, toggle-antialiasing,
 # toggle-checkerboard, toggle-fullscreen, toggle-bar, slideshow (start or stop),
@@ -110,7 +110,8 @@ background = "folder"
 # nudge left, right, up and down (a count goes further), move-to-position (the
 # count is the position), move-to-start, move-to-end, cut, paste-after and
 # paste-before (cancel puts back what is cut), sort (back to natural order), undo
-# and redo. The order of a folder is saved, never in the folder itself.
+# and redo. swap exchanges the two marked files. The order of a folder is saved,
+# never in the folder itself.
 # write-order renames the images to 001.jpg, 002.png and so on, after asking.
 [keys]
 # Milliseconds an ambiguous sequence waits for its next key.
@@ -219,6 +220,8 @@ timeout = 1000
 "<C-Up>" = "page-up"
 "<C-d>" = "half-page-down"
 "<C-u>" = "half-page-up"
+"0" = "row-start"
+"$" = "row-end"
 "=" = "thumb-larger"
 "<KPAdd>" = "thumb-larger"
 "-" = "thumb-smaller"
@@ -234,6 +237,7 @@ timeout = 1000
 "gm" = "move-to-position"
 "gH" = "move-to-start"
 "gL" = "move-to-end"
+"s" = "swap"
 "gs" = "sort"
 "u" = "undo"
 "<C-r>" = "redo"

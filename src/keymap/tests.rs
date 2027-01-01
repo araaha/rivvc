@@ -178,7 +178,17 @@ fn sequences_and_counts() {
     // A leading zero is not a count.
     assert_eq!(
         typed(e, &keymap, Mode::Gallery, "0j"),
-        [hit(Action::Move(Direction::Down), None)]
+        [
+            hit(Action::RowStart, None),
+            hit(Action::Move(Direction::Down), None)
+        ]
+    );
+    assert_eq!(
+        typed(e, &keymap, Mode::Gallery, "10j$"),
+        [
+            hit(Action::Move(Direction::Down), Some(10)),
+            hit(Action::RowEnd, None)
+        ]
     );
     assert!(typed(e, &keymap, Mode::Gallery, "99999999999999").is_empty());
     assert_eq!(e.pending(), "999999");

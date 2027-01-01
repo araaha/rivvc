@@ -5,7 +5,7 @@
 //!
 //! | Argument | Actions |
 //! |---|---|
-//! | none | `next`, `previous`, `first`, `last`, `zoom-in`, `zoom-out`, `actual-size`, `center`, `rotate-left`, `rotate-right`, `flip-horizontal`, `flip-vertical`, `toggle-antialiasing`, `toggle-checkerboard`, `toggle-fullscreen`, `toggle-animation`, `frame-next`, `frame-previous`, `slideshow`, `alternate`, `reload`, `remove`, `quit`, `print-quit`, `cancel`, `toggle-bar`, `page-up`, `page-down`, `half-page-up`, `half-page-down`, `thumb-larger`, `thumb-smaller`, `toggle-mark`, `mark-next`, `unmark-previous`, `mark-range`, `invert-marks`, `unmark-all`, `next-marked`, `previous-marked`, `visual-select`, `cut`, `paste-after`, `paste-before`, `move-to-position`, `move-to-start`, `move-to-end`, `undo`, `redo`, `sort`, `write-order` |
+//! | none | `next`, `previous`, `first`, `last`, `zoom-in`, `zoom-out`, `actual-size`, `center`, `rotate-left`, `rotate-right`, `flip-horizontal`, `flip-vertical`, `toggle-antialiasing`, `toggle-checkerboard`, `toggle-fullscreen`, `toggle-animation`, `frame-next`, `frame-previous`, `slideshow`, `alternate`, `reload`, `remove`, `quit`, `print-quit`, `cancel`, `toggle-bar`, `page-up`, `page-down`, `half-page-up`, `half-page-down`, `row-start`, `row-end`, `thumb-larger`, `thumb-smaller`, `toggle-mark`, `mark-next`, `unmark-previous`, `mark-range`, `invert-marks`, `unmark-all`, `next-marked`, `previous-marked`, `visual-select`, `cut`, `paste-after`, `paste-before`, `move-to-position`, `move-to-start`, `move-to-end`, `swap`, `undo`, `redo`, `sort`, `write-order` |
 //! | integer | `skip` |
 //! | `left`, `down`, `up`, `right` | `pan`, `page-pan`, `move`, `nudge` |
 //! | `optimal`, `fit`, `fill`, `width`, `height` | `scale` |
@@ -110,6 +110,10 @@ pub enum Action {
     PageDown,
     HalfPageUp,
     HalfPageDown,
+    /// To the leftmost file of the row.
+    RowStart,
+    /// To the rightmost file of the row.
+    RowEnd,
     ThumbLarger,
     ThumbSmaller,
     ToggleMark,
@@ -130,6 +134,8 @@ pub enum Action {
     MoveToPosition,
     MoveToStart,
     MoveToEnd,
+    /// Exchange the two marked files.
+    Swap,
     Undo,
     Redo,
     Sort,
@@ -138,7 +144,8 @@ pub enum Action {
 }
 
 impl Action {
-    /// Holding the key does it again and again.
+    /// Holding the key does it again and again. Not for what runs commands,
+    /// drops files, or would only flip something back and forth.
     pub fn repeats(&self) -> bool {
         self.navigates()
             || matches!(
@@ -152,6 +159,17 @@ impl Action {
                     | Self::PageDown
                     | Self::HalfPageUp
                     | Self::HalfPageDown
+                    | Self::ThumbLarger
+                    | Self::ThumbSmaller
+                    | Self::RotateLeft
+                    | Self::RotateRight
+                    | Self::FrameNext
+                    | Self::FramePrevious
+                    | Self::MarkNext
+                    | Self::UnmarkPrevious
+                    | Self::NextMarked
+                    | Self::PreviousMarked
+                    | Self::SwitchMode(_)
                     | Self::Nudge(_)
                     | Self::Undo
                     | Self::Redo
@@ -223,6 +241,8 @@ impl Action {
             "page-down" => Self::PageDown,
             "half-page-up" => Self::HalfPageUp,
             "half-page-down" => Self::HalfPageDown,
+            "row-start" => Self::RowStart,
+            "row-end" => Self::RowEnd,
             "thumb-larger" => Self::ThumbLarger,
             "thumb-smaller" => Self::ThumbSmaller,
             "toggle-mark" => Self::ToggleMark,
@@ -241,6 +261,7 @@ impl Action {
             "move-to-position" => Self::MoveToPosition,
             "move-to-start" => Self::MoveToStart,
             "move-to-end" => Self::MoveToEnd,
+            "swap" => Self::Swap,
             "undo" => Self::Undo,
             "redo" => Self::Redo,
             "sort" => Self::Sort,

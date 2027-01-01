@@ -323,6 +323,20 @@ impl Model {
         self.shift(|_, end| end)
     }
 
+    /// Exchanges the two marked entries, which stay marked. Does nothing unless
+    /// exactly two are, or while a cut is pending.
+    pub fn swap(&mut self) -> Changed {
+        if !self.cut.is_empty() || self.marks != 2 {
+            return None;
+        }
+        let marked = |&i: &u64| self.is_marked(i);
+        let a = self.full.iter().position(marked)?;
+        let b = self.full.iter().rposition(marked)?;
+        let mut new = self.full.clone();
+        new.swap(a, b);
+        self.reorder(new)
+    }
+
     /// Goes back to the natural order of the names, as one undo step.
     pub fn sort(&mut self) -> Changed {
         if !self.cut.is_empty() {

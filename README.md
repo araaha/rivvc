@@ -56,6 +56,7 @@ keyboard only:
 | `h` `j` `k` `l`, arrows | move |
 | `Ctrl+j` / `Ctrl+k`, with arrows too | a page down / up |
 | `Ctrl+d` / `Ctrl+u` | half a page down / up |
+| `0` / `$` | leftmost / rightmost in the row |
 | `gg` / `G` | first / last |
 | `=` / `-` (also keypad) | larger / smaller thumbnails |
 | `Enter` | view the image |
@@ -75,7 +76,8 @@ are apart are gathered first.
 | `d`, then `p` / `P` | cut, then paste after / before the cursor; `Esc` puts back what is cut |
 | `12gm` | move to position 12 |
 | `gH` / `gL` | move to the start / end |
-| `u` / `Ctrl+r` | undo / redo |
+| `s` | swap the two marked files, also if marked with `v` |
+| `u` / `Ctrl+r` | undo / redo any of these moves |
 | `gs` | back to the natural order of the names |
 | `W` | rename the files to match the order |
 
@@ -158,6 +160,9 @@ marks in the viewer. A command whose files another one is still working on is
 ignored. When no file is left, the window says that.
 
 A count before a key repeats it: `5n`, `10l`, `3=`; `5G` goes to the fifth file.
+
+Holding a key repeats what moves, marks and goes on, zooms, rotates, steps
+through frames, undoes or redoes, or switches between viewer and gallery.
 
 ## License
 

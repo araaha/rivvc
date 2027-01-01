@@ -99,6 +99,7 @@ impl App {
             Action::PasteAfter | Action::PasteBefore => "nothing is cut",
             Action::Undo => "nothing to undo",
             Action::Redo => "nothing to redo",
+            Action::Swap => "mark exactly two files to swap",
             Action::Sort => "already in natural order",
             Action::MoveToPosition if count.is_none() => {
                 return self.show_message("type the position first, as in 5gm".into());
@@ -113,6 +114,7 @@ impl App {
             Action::MoveToPosition => order.move_to(times.saturating_sub(1)),
             Action::MoveToStart => order.move_to_start(),
             Action::MoveToEnd => order.move_to_end(),
+            Action::Swap => order.swap(),
             Action::Cut => order.cut(),
             Action::PasteAfter => order.paste_after(),
             Action::PasteBefore => order.paste_before(),
@@ -307,6 +309,8 @@ impl App {
                     | Action::PageDown
                     | Action::HalfPageUp
                     | Action::HalfPageDown
+                    | Action::RowStart
+                    | Action::RowEnd
                     | Action::ThumbLarger
                     | Action::ThumbSmaller
                     | Action::ToggleFullscreen

@@ -354,6 +354,8 @@ impl App {
             Action::PageDown => self.turn_page(|l, at| l.move_pages(at, signed)),
             Action::HalfPageUp => self.turn_page(|l, at| l.move_half_pages(at, -signed)),
             Action::HalfPageDown => self.turn_page(|l, at| l.move_half_pages(at, signed)),
+            Action::RowStart => self.move_cursor(|l, at| l.row_start(at)),
+            Action::RowEnd => self.move_cursor(|l, at| l.row_end(at)),
             Action::Next => self.step(signed),
             Action::Previous => self.step(-signed),
             Action::Skip(n) => self.step((n as isize).saturating_mul(signed)),

@@ -79,6 +79,7 @@ impl Wheel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rivvc::action::Mode;
 
     #[test]
     fn modifiers_and_repeating_actions() {
@@ -88,7 +89,9 @@ mod tests {
         }
         assert!(!is_modifier(u32::from('q')) && !is_modifier(0xff51));
         assert!(Action::Next.repeats() && Action::ZoomOut.repeats());
-        assert!(!Action::Quit.repeats() && !Action::RotateRight.repeats());
+        assert!(Action::MarkNext.repeats() && Action::SwitchMode(Mode::Viewer).repeats());
+        assert!(!Action::Quit.repeats() && !Action::Remove.repeats());
+        assert!(!Action::ToggleMark.repeats() && !Action::WriteOrder.repeats());
     }
 
     #[test]

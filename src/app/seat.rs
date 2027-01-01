@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use rivvc::action::{Action, Direction, ScaleMode};
 use rivvc::browse::Nav;
-use rivvc::keymap::Match;
+use rivvc::keymap::{Key, Match};
 use rivvc::order::model::Model;
 use rivvc::view;
 
@@ -242,9 +242,9 @@ impl App {
     /// Acts on a due key repeat. To be called once all input received has been
     /// handled, so that a release stops it first.
     pub(super) fn repeat_tick(&mut self) {
-        if self.repeat.tick(Instant::now()).is_none() {
+        let Some(key) = self.repeat.tick(Instant::now()) else {
             return;
-        }
+        };
         let Some(action) = self.repeating.clone() else {
             return;
         };
@@ -253,12 +253,38 @@ impl App {
         let seen = if self.gallery.active {
             self.frame.is_none()
         } else {
-            !action.navigates() || self.image_on_screen()
+            let moves = action.navigates()
+                || matches!(
+                    action,
+                    Action::MarkNext
+                        | Action::UnmarkPrevious
+                        | Action::NextMarked
+                        | Action::PreviousMarked
+                        | Action::SwitchMode(_)
+                );
+            !moves || self.image_on_screen()
         };
         if !seen {
             return;
         }
+        let action = match action {
+            // Already there: the same key may lead back.
+            Action::SwitchMode(mode) if mode == self.mode() => match self.way_back(key) {
+                Some(action) => action,
+                None => return self.repeat.cancel(),
+            },
+            action => action,
+        };
         self.act(&action, None);
+    }
+
+    /// What `key` does by itself in the present mode, if that is to switch to
+    /// another one.
+    fn way_back(&self, key: u32) -> Option<Action> {
+        let input = self.xkb.as_ref()?.input(key, self.modifiers);
+        let key = Key::from_input(input)?;
+        let action = self.config.keys.get(self.mode(), &[key])?;
+        matches!(action, Action::SwitchMode(mode) if *mode != self.mode()).then(|| action.clone())
     }
 
     /// The image to show has been drawn, and the compositor wants the next
@@ -352,6 +378,7 @@ impl App {
             | Action::MoveToPosition
             | Action::MoveToStart
             | Action::MoveToEnd
+            | Action::Swap
             | Action::Sort
             | Action::Undo
             | Action::Redo => self.order_act(action, count),
@@ -370,6 +397,8 @@ impl App {
             | Action::PageDown
             | Action::HalfPageUp
             | Action::HalfPageDown
+            | Action::RowStart
+            | Action::RowEnd
             | Action::ThumbLarger
             | Action::ThumbSmaller => {}
             Action::FrameNext => self.step_frame(true),

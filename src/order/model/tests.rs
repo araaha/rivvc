@@ -94,6 +94,34 @@ fn marked_entries_gather_at_the_cursor() {
 }
 
 #[test]
+fn swapping_two_marked_entries() {
+    let mut m = model("abcdef");
+    m.set_cursor(1);
+    assert_eq!(m.swap(), None);
+    mark(&mut m, &[1]);
+    assert_eq!(m.swap(), None);
+    mark(&mut m, &[4]);
+    assert_eq!(m.swap(), Some(1..5));
+    // The cursor and the marks stay on their files.
+    assert_eq!((shown(&m), under(&m)), ("aecdbf".into(), "b".into()));
+    assert_eq!(m.mark_count(), 2);
+    m.undo();
+    assert_eq!(shown(&m), "abcdef");
+    m.redo();
+    assert_eq!(shown(&m), "aecdbf");
+    mark(&mut m, &[0]);
+    assert_eq!(m.swap(), None);
+    // A visual selection of two.
+    let mut m = model("abc");
+    m.start_visual(0);
+    m.set_cursor(1);
+    m.swap();
+    assert_eq!((shown(&m), m.is_visual()), ("bac".into(), false));
+    m.cut();
+    assert_eq!(m.swap(), None);
+}
+
+#[test]
 fn cut_and_paste() {
     let mut m = model("abcdef");
     m.set_cursor(1);

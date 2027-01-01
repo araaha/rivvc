@@ -15,7 +15,8 @@ pub struct Rect {
     pub h: u32,
 }
 
-/// A grid of square cells, centred horizontally. Cheap to make; make a new one
+/// A grid of square cells, centred in the viewport; one that does not fit its
+/// height starts at the top and scrolls. Cheap to make; make a new one
 /// when an input changes.
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
@@ -158,6 +159,19 @@ impl Layout {
         self.move_rows(index, halves.saturating_mul(rows))
     }
 
+    /// The leftmost entry of the row of `index`.
+    pub fn row_start(&self, index: usize) -> usize {
+        let index = index.min(self.count.saturating_sub(1));
+        index - index % self.columns
+    }
+
+    /// The rightmost entry of the row of `index`.
+    pub fn row_end(&self, index: usize) -> usize {
+        self.row_start(index)
+            .saturating_add(self.columns - 1)
+            .min(self.count.saturating_sub(1))
+    }
+
     fn pitch(&self) -> i64 {
         i64::from(self.cell) + i64::from(self.padding)
     }
@@ -177,13 +191,17 @@ impl Layout {
 
     fn cell_left(&self, column: usize) -> i64 {
         let pad = i64::from(self.padding);
-        let width = (self.columns as i64) * self.pitch() - pad;
+        // A single row may not fill all columns.
+        let columns = self.columns.min(self.count.max(1));
+        let width = (columns as i64) * self.pitch() - pad;
         let left = self.viewport.x + (i64::from(self.viewport.w) - width).div_euclid(2);
         left + column as i64 * self.pitch()
     }
 
     fn screen_y(&self, content: i64) -> i64 {
-        self.viewport.y.saturating_add(content - self.scroll as i64)
+        let free = u64::from(self.viewport.h).saturating_sub(self.content_height());
+        let top = self.viewport.y + (free / 2) as i64;
+        top.saturating_add(content - self.scroll as i64)
     }
 }
 
@@ -228,6 +246,21 @@ mod tests {
     }
 
     #[test]
+    fn small_grids_are_centred() {
+        // One full row: 120 high with its padding, in 230.
+        let at = |g: Layout, i| (g.cell_rect(i).x, g.cell_rect(i).y);
+        assert_eq!(at(grid(3, 0), 0), (15, 20 + 55 + 10));
+        assert_eq!(at(grid(1, 0), 0), (125, 85));
+        assert_eq!(
+            (at(grid(2, 0), 0), at(grid(2, 0), 1)),
+            ((70, 85), (180, 85))
+        );
+        // Exactly as high as the viewport, and with a short last row.
+        assert_eq!(at(grid(4, 0), 3), (15, 20 + 120));
+        assert_eq!(grid(2, 0).visible(), 0..2);
+    }
+
+    #[test]
     fn scale() {
         let g = Layout::new(VIEW, 100, 10, 1.5, 10, 0);
         assert_eq!((g.columns(), g.cell_rect(0).w), (2, 150));
@@ -268,6 +301,10 @@ mod tests {
         assert_eq!(g.move_half_pages(0, 1), 3);
         assert_eq!(g.move_pages(2, isize::MAX), 10);
         assert_eq!(g.move_pages(10, isize::MIN), 1);
+        assert_eq!((g.row_start(4), g.row_end(4)), (3, 5));
+        assert_eq!((g.row_start(3), g.row_end(5)), (3, 5));
+        // The last row is short.
+        assert_eq!((g.row_start(10), g.row_end(9)), (9, 10));
     }
 
     #[test]
@@ -286,6 +323,8 @@ mod tests {
                         g.cell_rect(count.saturating_sub(1));
                         assert!(g.scroll_to_show(count) <= g.max_scroll());
                         assert!(g.move_pages(0, isize::MAX) <= count);
+                        assert!(g.row_start(count) <= g.row_end(count));
+                        assert!(g.row_end(count) <= count);
                     }
                 }
             }
