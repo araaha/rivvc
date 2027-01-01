@@ -369,6 +369,51 @@ fn check(m: &Model, names: &HashSet<OsString>, marked: &BTreeSet<u64>) {
 }
 
 #[test]
+fn dropped_files_keep_their_places_in_the_order_to_save() {
+    let whole = |m: &Model| -> String {
+        let name = |&i: &u64| m.entry(i).or_else(|| m.dropped.get(&i)).unwrap();
+        let ids = m.whole_order();
+        ids.iter().map(|i| name(i).name.to_str().unwrap()).collect()
+    };
+    let mut m = model("cabd");
+    m.drop_all(&[1]);
+    m.drop_all(&[2]);
+    assert_eq!((full(&m), whole(&m)), ("cd".into(), "cabd".into()));
+    m.undo();
+    assert_eq!((full(&m), whole(&m)), ("cbd".into(), "cabd".into()));
+    m.redo();
+    assert_eq!((full(&m), whole(&m)), ("cd".into(), "cabd".into()));
+    // They follow the file before them.
+    m.move_to_end();
+    assert_eq!((full(&m), whole(&m)), ("dc".into(), "dcab".into()));
+    m.sort();
+    assert_eq!((full(&m), whole(&m)), ("cd".into(), "abcd".into()));
+    m.undo();
+    assert_eq!(whole(&m), "dcab");
+    m.undo();
+    m.undo();
+    m.undo();
+    assert_eq!((full(&m), whole(&m)), ("cabd".into(), "cabd".into()));
+
+    // What is left being in natural order does not make the whole so.
+    let mut m = model("cab");
+    m.drop_all(&[0]);
+    m.undo();
+    m.redo();
+    assert!(m.is_natural());
+    assert_eq!(whole(&m), "cab");
+
+    // A natural order stays one with files added, and the first may be dropped.
+    let mut m = model("ace");
+    m.drop_all(&[0, 1]);
+    m.add(os("b"));
+    assert_eq!(whole(&m), "abce");
+    m.add(os("c"));
+    m.forget_dropped(0);
+    assert_eq!(whole(&m), "bce", "another file has the name now");
+}
+
+#[test]
 fn random_operations() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for round in 0..150 {
@@ -645,4 +690,95 @@ fn removing_files_drops_their_marks_and_ends_a_selection() {
     assert_eq!((marked(&m).as_str(), m.mark_count()), ("b", 1));
     assert!(!m.is_visual());
     assert_ne!(m.marks_revision(), before);
+}
+
+#[test]
+fn dropped_files_come_back_with_undo() {
+    let mut m = model("abcdef");
+    m.set_cursor(3);
+    m.nudge_left(1);
+    assert_eq!(shown(&m), "abdcef");
+    m.drop_all(&[3]);
+    assert_eq!((shown(&m).as_str(), m.cursor()), ("abcef", Some(2)));
+    m.undo();
+    assert_eq!((shown(&m).as_str(), m.cursor()), ("abdcef", Some(2)));
+    assert!(m.id_of(&os("d")).is_some());
+    m.undo();
+    assert_eq!(shown(&m), "abcdef");
+    m.redo();
+    m.redo();
+    assert_eq!(shown(&m), "abcef");
+    assert!(m.id_of(&os("d")).is_none());
+    m.undo();
+    assert_eq!(shown(&m), "abdcef");
+}
+
+#[test]
+fn dropped_files_come_back_marked() {
+    let mut m = model("abcdef");
+    mark(&mut m, &[1, 4]);
+    m.drop_all(&[1, 4]);
+    assert_eq!((shown(&m).as_str(), m.mark_count()), ("acdf", 0));
+    m.undo();
+    assert_eq!((marked(&m).as_str(), m.mark_count()), ("be", 2));
+    m.redo();
+    assert_eq!((shown(&m).as_str(), m.mark_count()), ("acdf", 0));
+    m.clear_marks();
+    m.undo();
+    assert_eq!((shown(&m).as_str(), m.mark_count()), ("abcdef", 0));
+}
+
+#[test]
+fn every_file_can_be_dropped_and_come_back() {
+    let mut m = model("abc");
+    for id in 0..3 {
+        m.drop_all(&[id]);
+    }
+    assert_eq!((m.len(), m.cursor()), (0, None));
+    m.undo();
+    assert_eq!((shown(&m).as_str(), m.cursor()), ("c", Some(0)));
+    m.undo();
+    m.undo();
+    assert_eq!((shown(&m).as_str(), m.cursor()), ("abc", Some(0)));
+    assert_eq!(m.undo(), None);
+}
+
+#[test]
+fn undoing_a_drop_copes_with_what_happened_on_disk() {
+    let mut m = model("abcde");
+    m.drop_all(&[1]);
+    m.drop_all(&[2]);
+    m.drop_all(&[3]);
+    // One is deleted, one renamed, and a file takes the name of the third.
+    m.forget_dropped(1);
+    m.rename_dropped(2, os("z"));
+    m.add(os("d"));
+    assert_eq!(shown(&m), "ade");
+    while m.undo().is_some() {}
+    assert!(shown(&m).contains('z') && !shown(&m).contains('b'));
+    assert_eq!(shown(&m).matches('d').count(), 1);
+    assert_eq!(m.len(), 4);
+}
+
+#[test]
+fn files_added_since_a_drop_stay_on_undo_and_redo() {
+    let mut m = model("abde");
+    m.drop_all(&[1]);
+    m.add(os("c"));
+    m.undo();
+    assert_eq!(shown(&m), "abcde");
+    m.redo();
+    assert_eq!(shown(&m), "acde");
+}
+
+#[test]
+fn a_drop_while_something_is_cut_is_undone_after_the_cut() {
+    let mut m = model("abcd");
+    m.cut();
+    m.drop_all(&[2]);
+    assert_eq!(shown(&m), "bd");
+    m.undo();
+    assert_eq!(shown(&m), "abd");
+    m.undo();
+    assert_eq!(shown(&m), "abcd");
 }

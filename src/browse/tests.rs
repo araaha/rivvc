@@ -1213,3 +1213,89 @@ fn changes_in_the_gallery_reach_the_viewer_when_it_is_back() {
     }
     assert_eq!(f.browser.name(), "1");
 }
+
+/// Undoes, or redoes, and waits for the image.
+fn step(f: &mut Fixture, change: fn(&mut Model) -> Changed) -> bool {
+    let changed = f.browser.step_history(change).is_some();
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    changed
+}
+
+#[test]
+fn a_file_dropped_in_the_viewer_is_shown_again_by_undo() {
+    let mut f = browsed(4);
+    f.go(Nav::At(1));
+    f.browser.drop_files(&[1]);
+    while f.browser.is_pending() {
+        f.wait();
+    }
+    assert_eq!((f.browser.name(), f.browser.count()), (OsStr::new("2"), 3));
+    assert!(step(&mut f, Model::undo));
+    assert_eq!(
+        (f.browser.name(), f.browser.position()),
+        (OsStr::new("1"), 1)
+    );
+    assert!(step(&mut f, Model::redo));
+    assert_eq!(
+        (f.browser.name(), f.browser.position()),
+        (OsStr::new("2"), 1)
+    );
+    // Another one than that shown: the image stays.
+    assert!(step(&mut f, Model::undo));
+    f.go(Nav::At(3));
+    f.browser.drop_files(&[0]);
+    assert_eq!(f.browser.position(), 2);
+    assert!(step(&mut f, Model::undo));
+    assert_eq!(
+        (f.browser.name(), f.browser.position()),
+        (OsStr::new("3"), 3)
+    );
+    assert!(!step(&mut f, Model::undo));
+}
+
+#[test]
+fn undo_brings_files_back_when_none_was_left_or_the_next_one_was_loading() {
+    let mut f = browsed(2);
+    f.browser.drop_files(&[0, 1]);
+    assert!(f.browser.is_gone());
+    assert!(step(&mut f, Model::undo));
+    assert!(!f.browser.is_gone());
+    assert_eq!((f.browser.name(), f.browser.count()), (OsStr::new("0"), 2));
+
+    let mut f = fixture(3, &[], ROOMY, 1);
+    f.browser.drop_files(&[0]);
+    assert!(f.browser.is_pending());
+    assert!(step(&mut f, Model::undo));
+    assert_eq!(
+        (f.browser.name(), f.browser.position()),
+        (OsStr::new("0"), 0)
+    );
+}
+
+#[test]
+fn undo_of_a_drop_follows_what_happened_on_disk() {
+    let mut f = browsed(7);
+    f.browser.drop_files(&[1, 2, 3, 4]);
+    let applied = f
+        .browser
+        .apply(&changes(&[], &["1"], &[("2", "8"), ("3", "5")], &["4"]));
+    // What was moved over a listed file is what that shows now.
+    assert!(applied.modified.contains(&5));
+    assert_eq!(listed(&f.browser), ["0", "5", "6"]);
+    assert!(step(&mut f, Model::undo));
+    assert_eq!(listed(&f.browser), ["0", "8", "4", "5", "6"]);
+    assert_eq!(f.browser.path_of(2), Some(Path::new("8")));
+
+    // Deleted, and another file of that name made since; and one that a
+    // command moved away after it had been dropped.
+    let mut f = browsed(4);
+    f.browser.drop_files(&[1, 2]);
+    f.browser.apply(&changes(&[], &["1"], &[], &[]));
+    f.browser.apply(&changes(&["1"], &[], &[], &[]));
+    f.browser.vanish(&[2]);
+    assert_eq!(listed(&f.browser), ["0", "1", "3"]);
+    assert!(!step(&mut f, Model::undo));
+    assert_eq!(listed(&f.browser), ["0", "1", "3"]);
+}

@@ -94,6 +94,10 @@ impl App {
         }
     }
 
+    pub(super) fn is_watching(&self) -> bool {
+        self.watching.watcher.is_some()
+    }
+
     /// The watcher is readable.
     pub(super) fn folder_changed(&mut self) {
         let Some(watcher) = &mut self.watching.watcher else {

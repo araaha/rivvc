@@ -144,36 +144,24 @@ pub enum Action {
 }
 
 impl Action {
-    /// Holding the key does it again and again. Not for what runs commands,
-    /// drops files, or would only flip something back and forth.
-    pub fn repeats(&self) -> bool {
-        self.navigates()
-            || matches!(
-                self,
-                Self::Pan(_)
-                    | Self::PagePan(_)
-                    | Self::ZoomIn
-                    | Self::ZoomOut
-                    | Self::Move(_)
-                    | Self::PageUp
-                    | Self::PageDown
-                    | Self::HalfPageUp
-                    | Self::HalfPageDown
-                    | Self::ThumbLarger
-                    | Self::ThumbSmaller
-                    | Self::RotateLeft
-                    | Self::RotateRight
-                    | Self::FrameNext
-                    | Self::FramePrevious
-                    | Self::MarkNext
-                    | Self::UnmarkPrevious
-                    | Self::NextMarked
-                    | Self::PreviousMarked
-                    | Self::SwitchMode(_)
-                    | Self::Nudge(_)
-                    | Self::Undo
-                    | Self::Redo
-            )
+    /// Only looks at the image shown in another way.
+    pub fn is_view(&self) -> bool {
+        matches!(
+            self,
+            Self::Pan(_)
+                | Self::PagePan(_)
+                | Self::ZoomIn
+                | Self::ZoomOut
+                | Self::RotateLeft
+                | Self::RotateRight
+                | Self::FrameNext
+                | Self::FramePrevious
+        )
+    }
+
+    /// A count is a place in the list, not how often to do it.
+    pub fn counts_places(&self) -> bool {
+        matches!(self, Self::First | Self::Last | Self::MoveToPosition)
     }
 
     /// Moves through the list.

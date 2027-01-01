@@ -79,19 +79,14 @@ impl Wheel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rivvc::action::Mode;
 
     #[test]
-    fn modifiers_and_repeating_actions() {
+    fn tells_modifiers() {
         // Shift_L, Control_R, Caps_Lock, Super_L, ISO_Level3_Shift, Num_Lock.
         for sym in [0xffe1, 0xffe4, 0xffe5, 0xffeb, 0xfe03, 0xff7f] {
             assert!(is_modifier(sym), "{sym:#x}");
         }
         assert!(!is_modifier(u32::from('q')) && !is_modifier(0xff51));
-        assert!(Action::Next.repeats() && Action::ZoomOut.repeats());
-        assert!(Action::MarkNext.repeats() && Action::SwitchMode(Mode::Viewer).repeats());
-        assert!(!Action::Quit.repeats() && !Action::Remove.repeats());
-        assert!(!Action::ToggleMark.repeats() && !Action::WriteOrder.repeats());
     }
 
     #[test]

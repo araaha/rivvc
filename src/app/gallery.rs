@@ -29,6 +29,8 @@ struct Key {
     size: Size,
     bar: u32,
     top: u32,
+    /// Top of the first cell.
+    origin: i64,
     scroll: u64,
     columns: usize,
 }
@@ -326,6 +328,8 @@ impl App {
             browser.enter_gallery();
             self.gallery.active = true;
             self.gallery.leaving = false;
+            // Even with the bar hidden, for the room to keep for it.
+            self.load_font();
             self.drop_drag();
             self.set_title();
         } else {
@@ -432,9 +436,9 @@ impl App {
     pub(super) fn grid(&mut self) -> Option<Layout> {
         let size = self.target().ok()??;
         let ratio = f64::from(self.scale()) / 120.0;
-        let bar = self.gallery_bar(size.buffer.1, ratio);
+        let room = self.bar_room(size.buffer.1, ratio);
         let count = self.browser.as_ref()?.count();
-        Some(self.layout((size.buffer.0, size.buffer.1 - bar), ratio, count))
+        Some(self.layout(size.buffer, room, ratio, count))
     }
 
     fn gallery_bar(&mut self, height: u32, ratio: f64) -> u32 {
@@ -445,11 +449,36 @@ impl App {
         }
     }
 
-    fn layout(&self, (w, h): (u32, u32), ratio: f64, count: usize) -> Layout {
-        let viewport = Rect { x: 0, y: 0, w, h };
+    /// Height of the bar, and of what is kept clear for it. That is the same
+    /// without the bar, so that showing it does not move the cells.
+    fn bar_room(&mut self, height: u32, ratio: f64) -> (u32, u32) {
+        match self.gallery_bar(height, ratio) {
+            0 => (0, self.hidden_bar_height(height, ratio)),
+            bar => (bar, bar),
+        }
+    }
+
+    /// The grid in a buffer of `w` by `h`, from below a bar at the top on.
+    fn layout(
+        &self,
+        (w, h): (u32, u32),
+        (bar, room): (u32, u32),
+        ratio: f64,
+        count: usize,
+    ) -> Layout {
+        let (top, hidden) = match self.config.bar.position {
+            Position::Top => (bar, room - bar),
+            Position::Bottom => (0, 0),
+        };
+        let viewport = Rect {
+            x: 0,
+            y: hidden.into(),
+            w,
+            h: h - room,
+        };
         let cell = self.gallery.size + 2 * paint::BORDER;
         let scroll = self.gallery.scroll;
-        Layout::new(viewport, cell, paint::PADDING, ratio, count, scroll)
+        Layout::new(viewport, cell, paint::PADDING, ratio, count, scroll).within(-i64::from(top), h)
     }
 
     /// Prepares thumbnails: all the time in the gallery, and in the viewer only
@@ -510,7 +539,8 @@ impl App {
         let (w, h) = size.buffer;
         let scale = self.scale();
         let ratio = f64::from(scale) / 120.0;
-        let bar = self.gallery_bar(h, ratio);
+        let room = self.bar_room(h, ratio);
+        let bar = room.0;
         let area = h - bar;
         let top = match self.config.bar.position {
             Position::Top => bar,
@@ -522,10 +552,10 @@ impl App {
         let Some(cursor) = browser.order().cursor() else {
             return Ok(false);
         };
-        let mut layout = self.layout((w, area), ratio, browser.count());
+        let mut layout = self.layout((w, h), room, ratio, browser.count());
         let scroll = layout.scroll_to_show(cursor);
         self.gallery.scroll = scroll;
-        layout = self.layout((w, area), ratio, browser.count());
+        layout = self.layout((w, h), room, ratio, browser.count());
 
         if cursor != self.gallery.cursor {
             self.gallery.direction = if cursor > self.gallery.cursor {
@@ -561,6 +591,7 @@ impl App {
                 size,
                 bar,
                 top,
+                origin: layout.cell_rect(0).y,
                 scroll,
                 columns: layout.columns(),
             },

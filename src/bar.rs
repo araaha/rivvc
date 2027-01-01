@@ -268,9 +268,15 @@ fn device(logical: f64, scale: f64) -> u32 {
 
 /// The height of the bar in device pixels, zero if it is hidden.
 pub fn height(text: &mut TextRenderer, style: &BarStyle, scale: f64) -> u32 {
-    if !style.visible {
-        return 0;
+    if style.visible {
+        full_height(text, scale)
+    } else {
+        0
     }
+}
+
+/// The height the bar has in device pixels when it is shown.
+pub fn full_height(text: &mut TextRenderer, scale: f64) -> u32 {
     let px = text.px(scale);
     text.metrics(px).height + 2 * device(PAD_Y, scale)
 }

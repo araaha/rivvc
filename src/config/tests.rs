@@ -387,7 +387,7 @@ fn the_example_file_spells_out_the_defaults() {
     let Some(Data::Table(keys)) = root.get("keys").map(|v| &v.data) else {
         panic!("no [keys]");
     };
-    for (mode, count) in [("viewer", 66), ("gallery", 57)] {
+    for (mode, count) in [("viewer", 68), ("gallery", 57)] {
         let Some(Data::Table(table)) = keys.get(mode).map(|v| &v.data) else {
             panic!("no [keys.{mode}]");
         };

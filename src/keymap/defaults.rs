@@ -14,6 +14,8 @@ pub(super) const VIEWER: &[(&str, &str)] = &[
     ("G", "last"),
     ("r", "reload"),
     ("D", "remove"),
+    ("u", "undo"),
+    ("<C-r>", "redo"),
     ("<Tab>", "mark-next"),
     ("<S-Tab>", "unmark-previous"),
     ("v", "visual-select"),

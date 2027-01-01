@@ -130,6 +130,19 @@ impl App {
         if bar < height { bar } else { 0 }
     }
 
+    /// Height the bar has, or would have if it were not hidden; an estimate
+    /// until the font is there, and zero if there is no font to be had.
+    pub(super) fn hidden_bar_height(&mut self, height: u32, scale: f64) -> u32 {
+        let bar = match &mut self.text {
+            Some(text) => bar::full_height(text, scale),
+            None if self.font_pending || !self.font_asked => {
+                bar::estimated_height(self.config.font.size, scale)
+            }
+            None => 0,
+        };
+        if bar < height { bar } else { 0 }
+    }
+
     pub(super) fn bar_state(&self) -> Option<BarState> {
         let browser = self.browser.as_ref()?;
         let cursor = browser.order().cursor().filter(|_| self.gallery.active);

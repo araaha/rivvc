@@ -78,9 +78,42 @@ fn question(folder: &Path, plan: &Plan) -> String {
 }
 
 impl App {
-    /// The actions on the order. They are for the gallery only.
+    /// Undoes or redoes what was done to the list. Unlike the other actions on
+    /// it the viewer has this too, as files can be dropped there.
+    fn step_history(&mut self, undo: bool, times: usize) {
+        if self.behind_gallery() {
+            return;
+        }
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        let step = if undo { Model::undo } else { Model::redo };
+        let changed = browser.step_history(|order| {
+            // Stops when there is nothing left, however large the count.
+            (0..times).map_while(|_| step(order)).last()
+        });
+        match changed {
+            Some(image) => {
+                if image {
+                    self.image_changed();
+                } else {
+                    self.set_title();
+                }
+                self.save_order();
+            }
+            None if undo => self.show_message("nothing to undo".into()),
+            None => self.show_message("nothing to redo".into()),
+        }
+    }
+
+    /// The actions on the order. But for undoing, they are for the gallery
+    /// only.
     pub(super) fn order_act(&mut self, action: &Action, count: Option<u32>) {
-        if !self.gallery.active {
+        let times = count.unwrap_or(1) as usize;
+        if *action == Action::Undo {
+            return self.step_history(true, times);
+        }
+        if !self.gallery.active && *action != Action::Redo {
             return self.show_message("only in the gallery".into());
         }
         let columns = self.grid().map_or(1, |layout| layout.columns());
@@ -89,16 +122,16 @@ impl App {
         };
         let moves = !matches!(
             action,
-            Action::Cut | Action::PasteAfter | Action::PasteBefore | Action::Undo
+            Action::Cut | Action::PasteAfter | Action::PasteBefore
         );
         if moves && !browser.order().cut_ids().is_empty() {
             return self.show_message("paste what is cut first, or cancel".into());
         }
-        let times = count.unwrap_or(1) as usize;
+        if *action == Action::Redo {
+            return self.step_history(false, times);
+        }
         let nothing = match action {
             Action::PasteAfter | Action::PasteBefore => "nothing is cut",
-            Action::Undo => "nothing to undo",
-            Action::Redo => "nothing to redo",
             Action::Swap => "mark exactly two files to swap",
             Action::Sort => "already in natural order",
             Action::MoveToPosition if count.is_none() => {
@@ -119,8 +152,6 @@ impl App {
             Action::PasteAfter => order.paste_after(),
             Action::PasteBefore => order.paste_before(),
             Action::Sort => order.sort(),
-            Action::Undo => (0..times).fold(None, |all, _| order.undo().or(all)),
-            Action::Redo => (0..times).fold(None, |all, _| order.redo().or(all)),
             _ => None,
         });
         if !changed {
@@ -140,9 +171,10 @@ impl App {
         let Some(folder) = browser.folder().map(Path::to_path_buf) else {
             return;
         };
-        let ids = browser.order().full_order().iter();
+        // Files dropped from the list keep their places.
+        let whole = browser.order().whole_order();
         let path = |&id: &u64| browser.path_of(id).map(Path::to_path_buf);
-        let files = ids.filter_map(path).collect();
+        let files = whole.iter().filter_map(path).collect();
         if self.saver.is_none() {
             let Some(state) = saved::default_dir() else {
                 return self.notify("order not saved: no home directory".into());

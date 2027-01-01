@@ -645,6 +645,41 @@ impl Browser {
         changed
     }
 
+    /// `reorder` for undoing and redoing, which the viewer has too: there it
+    /// goes to a file that came back if that was the one shown, and on from
+    /// one that went. Returns `None` if nothing changed, else whether the image
+    /// to show did at once.
+    pub fn step_history(&mut self, step: impl FnOnce(&mut Model) -> Changed) -> Option<bool> {
+        let cursor = self.order.cursor_id();
+        step(&mut self.order)?;
+        self.revision += 1;
+        if let Some(position) = self.order.cursor() {
+            self.gap = position;
+        }
+        if self.paused {
+            return Some(false);
+        }
+        // Positions mean other files now.
+        let waiting = self.pending.and_then(|(target, query)| {
+            let start = self.order.position_of(target as u64)?;
+            let (lo, end) = (0, self.order.len());
+            let query = Query {
+                start,
+                lo,
+                end,
+                ..query
+            };
+            Some((target, query))
+        });
+        let moved = self.order.cursor_id() != cursor || !self.listed(self.current);
+        if moved || self.pending.is_some() != waiting.is_some() {
+            return Some(self.navigate(Nav::At(self.gap)));
+        }
+        self.pending = waiting;
+        self.schedule();
+        Some(false)
+    }
+
     /// The folder, if these are the files of just one.
     pub fn folder(&self) -> Option<&Path> {
         self.folder.as_deref()
@@ -740,6 +775,18 @@ impl Browser {
     /// The user is deleting these, so the neighbour moved to counts as asked
     /// for, and is rendered even if it is one decoded on demand only.
     pub fn remove(&mut self, gone: &[usize]) -> bool {
+        for &id in gone {
+            self.order.forget_dropped(id as u64);
+        }
+        self.take_off(gone, false)
+    }
+
+    /// `remove`, for files that are still there: undoing brings them back.
+    pub fn drop_files(&mut self, dropped: &[usize]) -> bool {
+        self.take_off(dropped, true)
+    }
+
+    fn take_off(&mut self, gone: &[usize], undoable: bool) -> bool {
         let was = self.position_of(self.current);
         let wanted: HashSet<u64> = gone.iter().map(|&i| i as u64).collect();
         let ids = self.order.ids().iter().enumerate();
@@ -749,11 +796,15 @@ impl Browser {
         // Those that are cut have no position.
         let cut = self.order.cut_ids().iter().filter(|id| wanted.contains(id));
         let listed: Vec<u64> = listed.into_iter().chain(cut.copied()).collect();
-        for &id in &listed {
-            self.bad[id as usize] = true;
+        if undoable {
+            self.order.drop_all(&listed);
+        } else {
+            for &id in &listed {
+                self.bad[id as usize] = true;
+            }
+            let paths = listed.iter().map(|&id| self.paths[id as usize].as_os_str());
+            self.order.remove_all(paths);
         }
-        let paths = listed.iter().map(|&id| self.paths[id as usize].as_os_str());
-        self.order.remove_all(paths);
         self.revision += u64::from(!listed.is_empty());
         // Where a position is now.
         let shift = |p: usize| p - positions.partition_point(|&r| r < p);

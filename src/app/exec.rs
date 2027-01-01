@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use rivvc::action::Exec;
+use rivvc::browse::Browser;
 use rivvc::thumb::Stamp;
 
 use super::{App, Async};
@@ -158,6 +159,25 @@ impl App {
             .map_or((0, 0), |b| (b.order().marks_revision(), b.revision()))
     }
 
+    /// Why `exec` would be refused, if it would.
+    fn exec_refusal(&self, exec: &Exec) -> Option<&'static str> {
+        let pending = self.browser.as_ref().is_some_and(Browser::is_pending);
+        let marks = exec.takes_files().then(|| self.listing());
+        refusal(
+            &self.sight,
+            self.sight_id(),
+            marks,
+            pending,
+            self.is_empty(),
+        )
+    }
+
+    /// Whether the present file and marks are on screen, and the command before
+    /// has ended.
+    pub(super) fn can_exec(&self, exec: &Exec) -> bool {
+        self.running.is_empty() && self.exec_refusal(exec).is_none()
+    }
+
     /// `{files}` is the marked files, or the current one without marks; `{file}`
     /// is the current one. Runs only if that is the one on screen, the screen
     /// told what is marked if `{files}` is used, no navigation is waiting, and
@@ -166,9 +186,7 @@ impl App {
         let Some(browser) = &self.browser else {
             return;
         };
-        let (pending, gone) = (browser.is_pending(), self.is_empty());
-        let marks = exec.takes_files().then(|| self.listing());
-        if let Some(why) = refusal(&self.sight, self.sight_id(), marks, pending, gone) {
+        if let Some(why) = self.exec_refusal(exec) {
             return self.notify(why.into());
         }
         let Some(selected) = self.selected() else {
@@ -229,6 +247,9 @@ impl App {
 
     /// Shows the files as they are now, instead of running a command on them.
     fn changed_unseen(&mut self, files: &[(u64, Stamp)]) {
+        // They may turn out not to be images any more, leaving the old ones on
+        // screen: going on takes another press.
+        self.repeat.cancel();
         let Some(browser) = &mut self.browser else {
             return;
         };
@@ -258,13 +279,20 @@ impl App {
             self.running.remove(file);
         }
         if let Some(error) = ran.error {
+            // A held key would only fail again.
+            self.repeat.cancel();
             self.notify(error);
         }
+        let watching = self.is_watching();
         let Some(browser) = &mut self.browser else {
             return;
         };
-        // Watching the folder may have told where they are by now.
-        let missing = |&i: &usize| browser.paths()[i].symlink_metadata().is_err();
+        // Watching the folder may have told where they are by now. Of files the
+        // user has dropped it will, and undoing needs their new names.
+        let missing = |&i: &usize| {
+            let listed = browser.order().name(i as u64).is_some();
+            (listed || !watching) && browser.paths()[i].symlink_metadata().is_err()
+        };
         let gone: Vec<usize> = ran.gone.into_iter().filter(missing).collect();
         if !gone.is_empty() && browser.vanish(&gone) {
             self.image_changed();

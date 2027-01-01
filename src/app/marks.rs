@@ -43,7 +43,7 @@ impl App {
     /// Gone back to the viewer, but the gallery is still on screen while the
     /// image under its cursor loads: the current one is not what is seen.
     /// Says so if it is, for what would act on that one to leave off.
-    fn behind_gallery(&mut self) -> bool {
+    pub(super) fn behind_gallery(&mut self) -> bool {
         let behind = self.gallery.leaving && self.browser.as_ref().is_some_and(Browser::is_pending);
         if behind {
             self.show_message("not done: another image is loading".into());
@@ -140,8 +140,8 @@ impl App {
         }
     }
 
-    /// Drops the marked files, or the current one, from the list. Nothing is
-    /// done to them on disk.
+    /// Drops the marked files, or the current one, from the list, until that is
+    /// undone. Nothing is done to them on disk.
     pub(super) fn remove_from_list(&mut self) {
         if self.behind_gallery() {
             return;
@@ -152,7 +152,7 @@ impl App {
         };
         let gone = targets(browser, current);
         let gone: Vec<usize> = gone.into_iter().map(|id| id as usize).collect();
-        if browser.remove(&gone) {
+        if browser.drop_files(&gone) {
             self.image_changed();
         }
     }

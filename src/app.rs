@@ -339,7 +339,7 @@ struct App {
     modifiers: xkb::Modifiers,
     repeat: Repeat,
     /// What the key being repeated does.
-    repeating: Option<Action>,
+    repeating: Option<(Action, Option<u32>)>,
     /// Its bindings, colours and limits.
     config: Config,
     engine: Engine,

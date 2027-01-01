@@ -15,12 +15,15 @@ pub struct Rect {
     pub h: u32,
 }
 
-/// A grid of square cells, centred in the viewport; one that does not fit its
-/// height starts at the top and scrolls. Cheap to make; make a new one
-/// when an input changes.
+/// A grid of square cells, centred in the window as far as the viewport allows;
+/// one that does not fit its height starts at the top and scrolls. Cheap to
+/// make; make a new one when an input changes.
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
+    /// Where a cell has to be to count as shown.
     viewport: Rect,
+    /// Top and height of what can be drawn to, the viewport included.
+    window: (i64, u32),
     cell: u32,
     padding: u32,
     columns: usize,
@@ -51,6 +54,7 @@ impl Layout {
         let columns = u64::from(viewport.w.saturating_sub(padding)) / pitch;
         let mut layout = Self {
             viewport,
+            window: (viewport.y, viewport.h),
             cell,
             padding,
             columns: columns.max(1) as usize,
@@ -59,6 +63,13 @@ impl Layout {
         };
         layout.scroll = layout.clamp_scroll(scroll);
         layout
+    }
+
+    /// Has the cells reach beyond the viewport, over a window from `top` on
+    /// that is `height` high.
+    pub fn within(mut self, top: i64, height: u32) -> Self {
+        self.window = (top, height);
+        self
     }
 
     pub fn columns(&self) -> usize {
@@ -94,14 +105,14 @@ impl Layout {
         }
     }
 
-    /// The entries with a cell at least partly in the viewport.
+    /// The entries with a cell at least partly in the window.
     pub fn visible(&self) -> Range<usize> {
-        if self.viewport.h == 0 {
+        if self.window.1 == 0 {
             return 0..0;
         }
         let (pitch, pad) = (self.pitch(), i64::from(self.padding));
-        let top = self.scroll as i64;
-        let bottom = top.saturating_add(self.viewport.h.into());
+        let top = self.scroll as i64 + (self.window.0 - self.viewport.y);
+        let bottom = top.saturating_add(self.window.1.into());
         // First row ending below the top, first row starting below the bottom.
         let first = (top - pad - i64::from(self.cell)).div_euclid(pitch) + 1;
         let end = (bottom - pad).saturating_add(pitch - 1).div_euclid(pitch);
@@ -199,8 +210,10 @@ impl Layout {
     }
 
     fn screen_y(&self, content: i64) -> i64 {
-        let free = u64::from(self.viewport.h).saturating_sub(self.content_height());
-        let top = self.viewport.y + (free / 2) as i64;
+        let height = self.content_height() as i64;
+        let free = (i64::from(self.viewport.h) - height).max(0);
+        let centred = self.window.0 + (i64::from(self.window.1) - height).div_euclid(2);
+        let top = centred.clamp(self.viewport.y, self.viewport.y + free);
         top.saturating_add(content - self.scroll as i64)
     }
 }
@@ -258,6 +271,34 @@ mod tests {
         // Exactly as high as the viewport, and with a short last row.
         assert_eq!(at(grid(4, 0), 3), (15, 20 + 120));
         assert_eq!(grid(2, 0).visible(), 0..2);
+    }
+
+    #[test]
+    fn a_bar_does_not_move_the_cells() {
+        // A window 250 high, 20 of which are for a bar at either end. With the
+        // bar, what is drawn to begins below it or ends above it.
+        for (count, scroll) in [(3, 0), (6, 0), (30, 0), (30, 500), (30, 9999)] {
+            for bar_on_top in [false, true] {
+                let y = if bar_on_top { 20 } else { 0 };
+                let area = Rect { y, ..VIEW };
+                let without = Layout::new(area, 100, 10, 1.0, count, scroll).within(0, 250);
+                let area = Rect { y: 0, ..VIEW };
+                let with = Layout::new(area, 100, 10, 1.0, count, scroll).within(-y, 250);
+                assert_eq!(with.cell_rect(0).y + y, without.cell_rect(0).y);
+                assert_eq!(with.visible(), without.visible());
+                assert_eq!(with.scroll_to_show(7), without.scroll_to_show(7));
+            }
+        }
+        // Centred in the window, unless the bar would cover it.
+        let view = Rect { y: 0, ..VIEW };
+        let top = |count| {
+            let g = Layout::new(view, 100, 10, 1.0, count, 0).within(0, 250);
+            g.cell_rect(0).y
+        };
+        assert_eq!((top(3), top(6)), (65 + 10, 10));
+        // The cells under a hidden bar are drawn.
+        let g = Layout::new(view, 100, 10, 1.0, 30, 0);
+        assert_eq!((g.visible(), g.within(0, 250).visible()), (0..6, 0..9));
     }
 
     #[test]

@@ -205,6 +205,13 @@ fn tiny_and_hidden() {
     let rect = draw(&mut r, &mut buf, 10, 10, 10, 1.0, &hidden, &data);
     assert_eq!(rect.height, 0);
     assert!(buf.iter().all(|&p| p == 0));
+    // The room kept for it is the same either way.
+    assert_eq!(height(&mut r, &hidden, 1.0), 0);
+    let shown = BarStyle {
+        visible: true,
+        ..hidden
+    };
+    assert_eq!(full_height(&mut r, 1.0), height(&mut r, &shown, 1.0));
 }
 
 #[test]

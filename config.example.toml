@@ -104,9 +104,9 @@ background = "folder"
 # invert-marks, unmark-all, next-marked, previous-marked, and visual-select,
 # which marks all from here to wherever you go; again keeps that, cancel undoes
 # it. remove takes the marked files, or the current one, off the list, never off
-# the disk. print-quit writes their paths to stdout and quits.
+# the disk; undo brings them back. print-quit writes their paths to stdout and quits.
 #
-# Order, in the gallery only: these move the marked files, or the current one.
+# Order, in the gallery only but for undo and redo: these move the marked files, or the current one.
 # nudge left, right, up and down (a count goes further), move-to-position (the
 # count is the position), move-to-start, move-to-end, cut, paste-after and
 # paste-before (cancel puts back what is cut), sort (back to natural order), undo
@@ -128,6 +128,8 @@ timeout = 1000
 "G" = "last"
 "r" = "reload"
 "D" = "remove"
+"u" = "undo"
+"<C-r>" = "redo"
 "<Tab>" = "mark-next"
 "<S-Tab>" = "unmark-previous"
 "v" = "visual-select"

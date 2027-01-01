@@ -74,6 +74,9 @@ impl Browser {
             .chain(replaced)
             .filter(|id| !moved.contains(id))
             .collect();
+        let overwritten = self.apply_to_dropped(changes, &added, |name| {
+            id(name).is_some_and(|id| !moved.contains(&id) && !gone.contains(&id))
+        });
         for name in (changes.removed.iter())
             .chain(changes.renamed.iter().map(|(old, _)| old))
             .chain(added.iter().copied())
@@ -98,14 +101,15 @@ impl Browser {
         self.add(new);
 
         let mut now: HashMap<&OsStr, usize> = HashMap::new();
-        if !changes.modified.is_empty() {
-            for &id in self.order.full_order() {
+        if !changes.modified.is_empty() || !overwritten.is_empty() {
+            let dropped = self.order.dropped().map(|(id, _)| id);
+            for id in dropped.chain(self.order.full_order().iter().copied()) {
                 if let Some(name) = self.paths[id as usize].file_name() {
                     now.insert(name, id as usize);
                 }
             }
         }
-        let modified = changes.modified.iter();
+        let modified = changes.modified.iter().chain(&overwritten);
         let modified: Vec<usize> = modified
             .filter_map(|n| now.get(n.as_os_str()).copied())
             .collect();
@@ -141,6 +145,58 @@ impl Browser {
         applied.image |= self.reload_current();
         self.schedule();
         applied
+    }
+
+    /// Has the files dropped by the user follow what happened on disk, so that
+    /// undoing brings back what is there. `stays` tells whether a listed file
+    /// keeps its name. Returns the names of listed files that a dropped one was
+    /// moved over: that one is gone, and they have its contents.
+    fn apply_to_dropped(
+        &mut self,
+        changes: &Changes,
+        added: &[&OsString],
+        stays: impl Fn(&OsString) -> bool,
+    ) -> Vec<OsString> {
+        let dropped: HashMap<OsString, u64> = (self.order.dropped())
+            .filter_map(|(id, _)| {
+                let name = self.paths[id as usize].file_name()?;
+                Some((name.to_os_string(), id))
+            })
+            .collect();
+        let mut overwritten = Vec::new();
+        if dropped.is_empty() {
+            return overwritten;
+        }
+        // Any file now of that name is another one, unless it was moved there.
+        let taken = changes.renamed.iter().map(|(_, new)| new);
+        let taken = taken.chain(added.iter().copied()).chain(&changes.removed);
+        let from: HashSet<&OsString> = changes.renamed.iter().map(|(old, _)| old).collect();
+        for name in taken.filter(|name| !from.contains(name)) {
+            if let Some(&id) = dropped.get(name) {
+                self.order.forget_dropped(id);
+            }
+        }
+        for (old, new) in &changes.renamed {
+            let Some(&id) = dropped.get(old) else {
+                continue;
+            };
+            if stays(new) {
+                self.order.forget_dropped(id);
+                overwritten.push(new.clone());
+            } else {
+                self.rename_dropped(id, new);
+            }
+        }
+        overwritten
+    }
+
+    fn rename_dropped(&mut self, id: u64, name: &OsStr) {
+        let index = id as usize;
+        self.paths[index] = self.paths[index].with_file_name(name);
+        let path = self.paths[index].clone().into_os_string();
+        self.order.rename_dropped(id, path);
+        self.bad[index] = false;
+        self.outdate_work(index);
     }
 
     /// The path of `name` in the folder, spelled as those of the other files.

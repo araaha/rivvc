@@ -208,12 +208,17 @@ impl App {
         }
         self.sight.key(!self.engine.pending().is_empty());
         let matches = self.engine.feed(&self.config.keys, self.mode(), input, now);
-        // What the key did by itself can be repeated by holding it, without
-        // the count.
+        // What the key did by itself is repeated by holding it, without the
+        // count unless that says where to go.
         let repeating = matches
             .last()
-            .filter(|m| self.engine.pending().is_empty() && m.action.repeats())
-            .map(|m| m.action.clone());
+            .filter(|_| self.engine.pending().is_empty())
+            .map(|m| {
+                (
+                    m.action.clone(),
+                    m.count.filter(|_| m.action.counts_places()),
+                )
+            });
         match &repeating {
             Some(_) => self.repeat.press(key, now),
             None => self.repeat.cancel(),
@@ -245,24 +250,15 @@ impl App {
         let Some(key) = self.repeat.tick(Instant::now()) else {
             return;
         };
-        let Some(action) = self.repeating.clone() else {
+        let Some((action, count)) = self.repeating.clone() else {
             return;
         };
-        // Moving on before the last image, or the last move of the cursor, was
-        // seen would only pile up work.
+        // Going on before the last image, or the last move of the cursor, was
+        // seen would only pile up work, and act on what nobody has seen.
         let seen = if self.gallery.active {
             self.frame.is_none()
         } else {
-            let moves = action.navigates()
-                || matches!(
-                    action,
-                    Action::MarkNext
-                        | Action::UnmarkPrevious
-                        | Action::NextMarked
-                        | Action::PreviousMarked
-                        | Action::SwitchMode(_)
-                );
-            !moves || self.image_on_screen()
+            action.is_view() || self.image_on_screen()
         };
         if !seen {
             return;
@@ -273,9 +269,21 @@ impl App {
                 Some(action) => action,
                 None => return self.repeat.cancel(),
             },
+            Action::Exec(ref exec) => {
+                // It was told once if nothing is left.
+                if self.is_empty() {
+                    return self.repeat.cancel();
+                }
+                // As if typed again, but only once it would not be refused.
+                self.sight.key(false);
+                if !self.can_exec(exec) {
+                    return;
+                }
+                action
+            }
             action => action,
         };
-        self.act(&action, None);
+        self.act(&action, count);
     }
 
     /// What `key` does by itself in the present mode, if that is to switch to

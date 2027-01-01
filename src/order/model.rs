@@ -13,7 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 
 use crate::files::natural_cmp;
 
-/// Undo steps kept.
+/// Undo steps kept, each with the files that were in the list.
 const HISTORY: usize = 100;
 
 /// Positions whose cells need redrawing; `None` if nothing shown changed (a
@@ -36,10 +36,27 @@ struct Visual {
     before: HashSet<u64>,
 }
 
+/// What undoing goes back to.
+struct Snapshot {
+    /// With the dropped entries at their places.
+    order: Vec<u64>,
+    /// The entries dropped then.
+    dropped: HashSet<u64>,
+    cursor: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct Model {
     /// Indexed by id; ids are never reused.
     entries: Vec<Option<Entry>>,
+    /// The entries the user took off the list, which undoing can bring back.
+    /// To all else they are gone.
+    dropped: HashMap<u64, Entry>,
+    /// The order with the dropped entries at their places, as of the last
+    /// change; only maintained while there are any.
+    whole: Vec<u64>,
+    /// `whole` was in natural order.
+    whole_natural: bool,
     by_name: HashMap<OsString, u64>,
     full: Vec<u64>,
     /// `full` without the cut entries; only maintained while a cut is pending.
@@ -53,8 +70,8 @@ pub struct Model {
     /// The entry marking a range starts at.
     anchor: Option<u64>,
     visual: Option<Visual>,
-    undo: VecDeque<Vec<u64>>,
-    redo: Vec<Vec<u64>>,
+    undo: VecDeque<Snapshot>,
+    redo: Vec<Snapshot>,
     natural: Cell<Option<bool>>,
 }
 
@@ -89,10 +106,45 @@ impl Model {
         self.ids().is_empty()
     }
 
-    /// The order including pending-cut entries at their original places. This
-    /// is the order to persist.
+    /// The order including pending-cut entries at their original places.
     pub fn full_order(&self) -> &[u64] {
         &self.full
+    }
+
+    /// The order to persist: the full one, and in it the dropped entries, which
+    /// are still in the folder. Each follows the entry it came after.
+    pub fn whole_order(&self) -> Vec<u64> {
+        if self.dropped.is_empty() {
+            return self.full.clone();
+        }
+        let mut after: HashMap<Option<u64>, Vec<u64>> = HashMap::new();
+        let mut previous = None;
+        for &id in &self.whole {
+            if self.entry(id).is_some() {
+                previous = Some(id);
+            } else if let Some(entry) = self.dropped.get(&id)
+                // Else another file has taken its name.
+                && !self.by_name.contains_key(&entry.name)
+            {
+                after.entry(previous).or_default().push(id);
+            }
+        }
+        let mut out = after.remove(&None).unwrap_or_default();
+        for &id in &self.full {
+            out.push(id);
+            out.extend(after.remove(&Some(id)).into_iter().flatten());
+        }
+        if self.whole_natural && self.is_natural() {
+            // Files may have been added or renamed.
+            out.sort_by(|&a, &b| self.compare(a, b));
+        }
+        out
+    }
+
+    /// Makes `whole` the order the dropped entries have their places in.
+    fn set_whole(&mut self, whole: Vec<u64>) {
+        self.whole_natural = self.sorted(&whole);
+        self.whole = whole;
     }
 
     /// The pending cut, in paste order.
@@ -276,6 +328,9 @@ impl Model {
                 entry.was_marked = false;
             }
         }
+        for entry in self.dropped.values_mut() {
+            entry.marked = false;
+        }
         if self.marks == 0 {
             return None;
         }
@@ -344,7 +399,16 @@ impl Model {
         }
         let mut new = self.full.clone();
         new.sort_by(|&a, &b| self.compare(a, b));
-        self.reorder(new)
+        if new == self.full {
+            return None;
+        }
+        self.edit(|model| {
+            model.reorder_silently(new);
+            let mut whole = model.whole_order();
+            whole.sort_by(|&a, &b| model.compare(a, b));
+            model.set_whole(whole);
+            Vec::new()
+        })
     }
 
     /// `to` maps the block's position among the other entries, and their
@@ -444,7 +508,7 @@ impl Model {
         self.view.clear();
     }
 
-    /// Reverts the last reordering, or cancels the pending cut.
+    /// Reverts the last reordering or dropping, or cancels the pending cut.
     pub fn undo(&mut self) -> Changed {
         if !self.cut.is_empty() {
             return self.cancel_cut();
@@ -453,11 +517,9 @@ impl Model {
             let new = self.restore(&snapshot);
             // External changes can leave a step with nothing to do.
             if new != self.full {
-                return self.edit(|model| {
-                    model.redo.push(std::mem::replace(&mut model.full, new));
-                    model.natural.set(None);
-                    Vec::new()
-                });
+                let now = self.snapshot();
+                self.redo.push(now);
+                return self.go_to(&snapshot, new);
             }
         }
         None
@@ -470,37 +532,120 @@ impl Model {
         while let Some(snapshot) = self.redo.pop() {
             let new = self.restore(&snapshot);
             if new != self.full {
-                return self.edit(|model| {
-                    model
-                        .undo
-                        .push_back(std::mem::replace(&mut model.full, new));
-                    model.natural.set(None);
-                    Vec::new()
-                });
+                let now = self.snapshot();
+                self.undo.push_back(now);
+                return self.go_to(&snapshot, new);
             }
         }
         None
     }
 
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            order: self.whole_order(),
+            dropped: self.dropped.keys().copied().collect(),
+            cursor: self.cursor_id,
+        }
+    }
+
+    /// Makes `new` the order, which is that of `snapshot` as `restore` returned
+    /// it. The cursor returns to a file that comes back if it was on it.
+    fn go_to(&mut self, snapshot: &Snapshot, new: Vec<u64>) -> Changed {
+        self.edit(|model| {
+            model.set_whole(snapshot.order.clone());
+            for &id in &new {
+                if let Some(entry) = model.dropped.remove(&id) {
+                    model.marks += usize::from(entry.marked);
+                    model.marks_revision += u64::from(entry.marked);
+                    model.by_name.insert(entry.name.clone(), id);
+                    model.entries[id as usize] = Some(entry);
+                    if snapshot.cursor == Some(id) {
+                        model.cursor_id = Some(id);
+                    }
+                }
+            }
+            let old = std::mem::replace(&mut model.full, new);
+            for id in old {
+                if snapshot.dropped.contains(&id) {
+                    model.set_aside(id);
+                }
+            }
+            model.natural.set(None);
+            Vec::new()
+        })
+    }
+
+    /// Takes the entries with these ids off the list, as one undo step. Those
+    /// that are cut are left.
+    pub fn drop_all(&mut self, ids: &[u64]) -> Changed {
+        let shown = |id: &u64| self.entry(*id).is_some_and(|e| !e.cut);
+        let ids: Vec<u64> = ids.iter().copied().filter(shown).collect();
+        if ids.is_empty() {
+            return None;
+        }
+        self.edit(|model| {
+            model.remember();
+            model.set_whole(model.whole_order());
+            for id in ids {
+                model.set_aside(id);
+            }
+            model.drop_destroyed();
+            Vec::new()
+        })
+    }
+
+    /// Moves an entry to the dropped ones; it must leave `full` too.
+    fn set_aside(&mut self, id: u64) {
+        if let Some(entry) = self.entries[id as usize].take() {
+            self.by_name.remove(&entry.name);
+            self.marks -= usize::from(entry.marked);
+            self.marks_revision += u64::from(entry.marked);
+            self.dropped.insert(id, entry);
+        }
+    }
+
+    /// The entries taken off with `drop_all`, in no order.
+    pub fn dropped(&self) -> impl Iterator<Item = (u64, &OsStr)> {
+        self.dropped.iter().map(|(&id, e)| (id, &*e.name))
+    }
+
+    /// The file of a dropped entry has disappeared: it cannot come back.
+    pub fn forget_dropped(&mut self, id: u64) {
+        self.dropped.remove(&id);
+    }
+
+    /// The file of a dropped entry was renamed.
+    pub fn rename_dropped(&mut self, id: u64, name: OsString) {
+        if let Some(entry) = self.dropped.get_mut(&id) {
+            entry.name = name;
+        }
+    }
+
     /// The order of `snapshot`, adjusted to the files that exist now: removed
-    /// ones are dropped, and added ones go to their natural places if the rest
+    /// ones are left out, and added ones go to their natural places if the rest
     /// is in natural order, else after their current predecessors.
-    fn restore(&self, snapshot: &[u64]) -> Vec<u64> {
+    fn restore(&self, snapshot: &Snapshot) -> Vec<u64> {
         let mut known = vec![false; self.entries.len()];
         let mut base = Vec::with_capacity(self.full.len());
-        for &id in snapshot {
-            if self.entry(id).is_some() {
+        let listed = |id: &&u64| !snapshot.dropped.contains(id);
+        for &id in snapshot.order.iter().filter(listed) {
+            // Another file may have taken the name of a dropped one.
+            let dropped = self.dropped.get(&id);
+            if self.entry(id).is_some()
+                || dropped.is_some_and(|e| !self.by_name.contains_key(&e.name))
+            {
                 known[id as usize] = true;
                 base.push(id);
             }
         }
-        if base.len() == self.full.len() {
+        let is_new = |i: &u64| !known[*i as usize] && !snapshot.dropped.contains(i);
+        if !self.full.iter().any(is_new) {
             return base;
         }
         let mut out = Vec::with_capacity(self.full.len());
         if self.sorted(&base) {
             let mut added = self.full.clone();
-            added.retain(|&i| !known[i as usize]);
+            added.retain(is_new);
             added.sort_by(|&a, &b| self.compare(a, b));
             let mut added = added.into_iter().peekable();
             for id in base {
@@ -516,7 +661,7 @@ impl Model {
             for &id in &self.full {
                 if known[id as usize] {
                     previous = Some(id);
-                } else {
+                } else if is_new(&id) {
                     after.entry(previous).or_default().push(id);
                 }
             }
@@ -685,7 +830,8 @@ impl Model {
     }
 
     fn compare(&self, a: u64, b: u64) -> Ordering {
-        let name = |i| self.name(i).map_or(&[][..], OsStr::as_bytes);
+        let entry = |i| self.entry(i).or_else(|| self.dropped.get(&i));
+        let name = |i| entry(i).map_or(&[][..], |e| e.name.as_bytes());
         natural_cmp(name(a), name(b))
     }
 
@@ -709,12 +855,19 @@ impl Model {
         if new == self.full {
             return;
         }
+        self.remember();
+        self.full = new;
+        self.natural.set(None);
+    }
+
+    /// Makes what there is now an undo step.
+    fn remember(&mut self) {
         if self.undo.len() == HISTORY {
             self.undo.pop_front();
         }
-        self.undo.push_back(std::mem::replace(&mut self.full, new));
+        let now = self.snapshot();
+        self.undo.push_back(now);
         self.redo.clear();
-        self.natural.set(None);
     }
 
     /// Runs a change to the order or the cut, keeps the cursor on its entry and
@@ -726,6 +879,11 @@ impl Model {
         let old = self.ids().to_vec();
         let old_cursor = (self.cursor(), self.cursor_id);
         let touched = change(self);
+        if self.dropped.is_empty() {
+            self.whole = Vec::new();
+        } else {
+            self.set_whole(self.whole_order());
+        }
         if !self.cut.is_empty() {
             let entries = &self.entries;
             self.view.clone_from(&self.full);

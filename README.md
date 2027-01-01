@@ -77,7 +77,7 @@ are apart are gathered first.
 | `12gm` | move to position 12 |
 | `gH` / `gL` | move to the start / end |
 | `s` | swap the two marked files, also if marked with `v` |
-| `u` / `Ctrl+r` | undo / redo any of these moves |
+| `u` / `Ctrl+r` | undo / redo any of these moves, or `D` |
 | `gs` | back to the natural order of the names |
 | `W` | rename the files to match the order |
 
@@ -107,7 +107,7 @@ marked, and the gallery outlines them.
 | `U` | unmark all; `Ctrl+u` too in the viewer |
 | `N` | next marked file; `]m` too in the gallery |
 | `P` | previous marked file in the viewer; `[m` in the gallery |
-| `D` | remove the marked files, or this one, from the list; nothing happens on disk |
+| `D` | remove the marked files, or this one, from the list; nothing happens on disk, and `u` brings them back (`Ctrl+r` redoes it) |
 | `Q` | print the paths of the marked files, or this one, one per line, and quit |
 
 Any other change to the marks, leaving for the other view, or running a command
@@ -161,8 +161,9 @@ ignored. When no file is left, the window says that.
 
 A count before a key repeats it: `5n`, `10l`, `3=`; `5G` goes to the fifth file.
 
-Holding a key repeats what moves, marks and goes on, zooms, rotates, steps
-through frames, undoes or redoes, or switches between viewer and gallery.
+Holding a key repeats it, whatever it does. That includes `X`: held, it moves one
+file after another to the trash, each once it has been on screen and the command
+before has ended. It stops if the command fails.
 
 ## License
 
