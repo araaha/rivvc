@@ -19,7 +19,8 @@ use super::App;
 
 /// Frames prepared ahead, apart from the one the thread holds.
 const AHEAD: usize = 2;
-/// The view has to stay the same this long before SVG is rendered for it.
+/// The view has to stay the same this long before SVG that takes longer than
+/// this to render is rendered for it. Other SVG is rendered all the time.
 const SETTLE: Duration = Duration::from_millis(80);
 /// Larger frames are not filtered when they are shown at less than half size.
 const FILTERED_PIXELS: usize = 4 << 20;
@@ -54,7 +55,8 @@ struct Frame {
 enum Message {
     Frame(Frame),
     Document(SvgCanceller),
-    Rendered(Region, Image),
+    /// There is no image if that failed.
+    Rendered(Region, Option<Image>, Duration),
 }
 
 /// The thread's side.
@@ -112,12 +114,12 @@ impl Worker {
             };
             let (x, y) = (&region.x, &region.y);
             let (w, h) = (x.end - x.start, y.end - y.start);
+            let start = Instant::now();
             let image =
                 document.render_region(region.full.0, region.full.1, x.start, y.start, w, h);
             // Without it, the image stays as blurred as it is.
-            if let Ok(image) = image
-                && self.send(Message::Rendered(region, image)).is_err()
-            {
+            let message = Message::Rendered(region, image.ok(), start.elapsed());
+            if self.send(message).is_err() {
                 return;
             }
         }
@@ -249,11 +251,16 @@ impl Player {
 
 struct Document {
     canceller: SvgCanceller,
+    /// The last one rendered, maybe for another zoom.
     sharp: Option<(Region, Image)>,
+    /// The last rendering took long.
+    slow: bool,
     /// The latest one asked for.
     asked: Option<Region>,
     /// The view last seen, and when it counts as settled unless it does.
     view: Option<(Placement, Option<Instant>)>,
+    /// The size of the area that view is in.
+    window: (u32, u32),
 }
 
 impl Drop for Document {
@@ -329,14 +336,34 @@ impl Live {
                     *kind = Kind::Document(Document {
                         canceller,
                         sharp: None,
+                        slow: false,
                         asked: None,
                         view: None,
+                        window: (0, 0),
                     });
                 }
-                (Message::Rendered(region, image), Kind::Document(document)) => {
+                (Message::Rendered(region, image, took), Kind::Document(document)) => {
+                    document.slow = took > SETTLE;
+                    let Some(image) = image else {
+                        continue;
+                    };
+                    let seen = document
+                        .view
+                        .and_then(|(v, _)| visible(&v, document.window, 0));
+                    let fits = |r: &Region| seen.as_ref().is_some_and(|seen| covers(r, seen));
+                    if document.sharp.as_ref().is_some_and(|(r, _)| fits(r)) && !fits(&region) {
+                        // The view is back where the last one was for. This one
+                        // has to be asked for again.
+                        document.asked = None;
+                        continue;
+                    }
                     document.sharp = Some((region, image));
-                    // It may be for a view that has been left since.
-                    document.view = None;
+                    // It may be for a view that has been left since. If it was
+                    // slow, the next one still waits for the view to settle.
+                    document.view = document
+                        .view
+                        .filter(|_| document.slow)
+                        .map(|(view, at)| (view, at.or(Some(now + SETTLE))));
                     changed = true;
                 }
                 (Message::Rendered(..), _) => {}
@@ -344,30 +371,32 @@ impl Live {
         }
     }
 
-    /// Has the view rendered once it has settled. `window` is the size of the
-    /// area it is in, and `image` that of the image.
+    /// Has the view rendered, if that is slow only once it has settled. `window`
+    /// is the size of the area it is in, and `image` that of the image.
     fn sharpen(&mut self, view: Placement, window: (u32, u32), image: (u32, u32), now: Instant) {
         let Kind::Document(document) = &mut self.kind else {
             return;
         };
+        document.window = window;
         match document.view {
             Some((seen, at)) if seen == view => {
                 if at.is_none_or(|at| now < at) {
                     return;
                 }
             }
-            Some(_) => {
+            Some(_) if document.slow => {
                 document.view = Some((view, Some(now + SETTLE)));
                 return;
             }
-            None => {}
+            _ => {}
         }
         document.view = Some((view, None));
-        let Some(visible) = visible(&view, window, 0) else {
+        // Before moving gets to the end of what there is.
+        let Some(near) = visible(&view, window, 8) else {
             return;
         };
-        let covered = |r: &Region| covers(r, &visible);
-        let done = visible.full == image
+        let covered = |r: &Region| covers(r, &near);
+        let done = near.full == image
             || document.sharp.as_ref().is_some_and(|(r, _)| covered(r))
             || document.asked.as_ref().is_some_and(covered);
         if done {
@@ -380,11 +409,12 @@ impl Live {
         }
     }
 
-    /// What to draw instead of the image, and where.
+    /// What to draw instead of the image, which has the size `still`, and where.
     pub(super) fn picture(
         &self,
         view: &Placement,
         window: (u32, u32),
+        still: (u32, u32),
     ) -> Option<(&Image, Placement)> {
         match &self.kind {
             Kind::Unknown => None,
@@ -400,8 +430,15 @@ impl Live {
             }
             Kind::Document(document) => {
                 let (region, image) = document.sharp.as_ref()?;
-                let visible = visible(view, window, 0)?;
-                covers(region, &visible).then(|| (image, place(region, view)))
+                let full = visible(view, window, 0)?.full;
+                // Until there is one for this zoom, one for another will do if
+                // it is sharper than the image.
+                let sharper = region.full.0 > still.0 && full.0 > still.0;
+                if region.full != full && !sharper {
+                    return None;
+                }
+                let place = place(region, view);
+                fills(&place, view, window).then_some((image, place))
             }
         }
     }
@@ -462,7 +499,8 @@ fn visible(view: &Placement, window: (u32, u32), margin: u32) -> Option<Region> 
     })
 }
 
-/// Where a region of the image that `view` places goes.
+/// Where a region of the image that `view` places goes, scaled if it was
+/// rendered for another zoom.
 fn place(region: &Region, view: &Placement) -> Placement {
     let Orientation {
         transpose,
@@ -475,14 +513,33 @@ fn place(region: &Region, view: &Placement) -> Placement {
     } else {
         ((x, y), region.full)
     };
-    let (x, y) = (mirror(x, width, flip_x), mirror(y, height, flip_y));
+    let axis = |range, size, flip, to: u64| {
+        let range = mirror(range, size, flip);
+        let scaled = |at: u32| {
+            let size = u128::from(size);
+            ((u128::from(at) * u128::from(to) + size / 2) / size) as u64
+        };
+        (scaled(range.start), scaled(range.end))
+    };
+    let (left, right) = axis(x, width, flip_x, view.width);
+    let (top, bottom) = axis(y, height, flip_y, view.height);
     Placement {
-        x: view.x + i64::from(x.start),
-        y: view.y + i64::from(y.start),
-        width: u64::from(x.end - x.start),
-        height: u64::from(y.end - y.start),
+        x: view.x + left as i64,
+        y: view.y + top as i64,
+        width: right - left,
+        height: bottom - top,
         ..*view
     }
+}
+
+/// Whether `part` covers all that `view` shows in a window.
+fn fills(part: &Placement, view: &Placement, window: (u32, u32)) -> bool {
+    let axis = |at: i64, size: u64, whole_at: i64, whole: u64, window: u32| {
+        at <= whole_at.max(0)
+            && at + size as i64 >= (whole_at + whole as i64).min(i64::from(window))
+    };
+    axis(part.x, part.width, view.x, view.width, window.0)
+        && axis(part.y, part.height, view.y, view.height, window.1)
 }
 
 impl App {
@@ -672,5 +729,132 @@ mod tests {
             antialias: true,
         };
         assert_eq!(visible(&away, (200, 100), 0), None);
+    }
+
+    #[test]
+    fn a_region_for_another_zoom_is_scaled_into_place() {
+        let window = (200, 100);
+        let view = |x, y, width, height, n: u32| Placement {
+            x,
+            y,
+            width,
+            height,
+            orientation: Orientation {
+                transpose: n & 1 != 0,
+                flip_x: n & 2 != 0,
+                flip_y: n & 4 != 0,
+            },
+            antialias: true,
+        };
+        for n in 0..8 {
+            let old = view(-300, -200, 1000, 600, n);
+            let region = visible(&old, window, 4).unwrap();
+            // Zoomed in a little around the centre of the window.
+            let new = view(-340, -225, 1100, 660, n);
+            let p = place(&region, &new);
+            assert_eq!((p.x, p.y, p.width, p.height), (-65, -32, 330, 165), "{n}");
+            assert!(fills(&p, &new, window));
+            // Zoomed out too far, and moved too far.
+            let out = view(-100, -75, 500, 300, n);
+            assert!(!fills(&place(&region, &out), &out, window));
+            let moved = view(-351, -200, 1000, 600, n);
+            assert!(!fills(&place(&region, &moved), &moved, window));
+            // All of the image stays all of it, whatever the rounding.
+            let all = visible(&view(0, 0, 150, 90, n), window, 0).unwrap();
+            let new = view(7, 3, 167, 97, n);
+            assert_eq!(place(&all, &new), new);
+        }
+    }
+
+    fn live(kind: Kind) -> (Live, mpsc::SyncSender<Message>, Receiver<Command>) {
+        let (messages_in, messages) = mpsc::sync_channel(AHEAD);
+        let (commands, commands_out) = mpsc::channel();
+        let live = Live {
+            path: PathBuf::new(),
+            kind,
+            messages,
+            commands,
+            used: mpsc::channel().0,
+        };
+        (live, messages_in, commands_out)
+    }
+
+    #[test]
+    fn views_are_rendered_while_moving_unless_that_is_slow() {
+        let canceller =
+            SvgDocument::open(b"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='60'/>");
+        // Without librsvg there is nothing to test.
+        let Ok(document) = canceller else { return };
+        let (mut live, messages, commands) = live(Kind::Document(Document {
+            canceller: document.canceller(),
+            sharp: None,
+            slow: false,
+            asked: None,
+            view: None,
+            window: (0, 0),
+        }));
+        let (window, still) = ((200, 100), (100, 60));
+        let view = |x| Placement {
+            x,
+            y: -200,
+            width: 1000,
+            height: 600,
+            orientation: Orientation::default(),
+            antialias: true,
+        };
+        let t = Instant::now();
+        let asked = || match commands.try_recv() {
+            Ok(Command::Render(region)) => Some(region),
+            _ => None,
+        };
+        live.sharpen(view(-300), window, still, t);
+        let region = asked().unwrap();
+        assert!(live.picture(&view(-300), window, still).is_none());
+        let image = || Image {
+            width: 300,
+            height: 150,
+            pixels: vec![0; 300 * 150],
+            opaque: false,
+        };
+        let rendered = |took| Message::Rendered(region.clone(), Some(image()), took);
+        messages.send(rendered(Duration::ZERO)).unwrap();
+        assert!(live.take(t));
+        assert!(live.picture(&view(-300), window, still).is_some());
+        // There is still enough around it, and then no longer.
+        live.sharpen(view(-310), window, still, t);
+        assert_eq!(asked(), None);
+        live.sharpen(view(-340), window, still, t);
+        assert!(asked().is_some());
+        assert!(live.picture(&view(-340), window, still).is_some());
+        // The image itself is as good for anything up to its own size.
+        assert!(live.picture(&view(-340), window, (1000, 600)).is_some());
+        let larger = Placement {
+            x: -340,
+            y: -225,
+            width: 1100,
+            height: 660,
+            ..view(0)
+        };
+        assert!(live.picture(&larger, window, still).is_some());
+        assert!(live.picture(&larger, window, (1000, 600)).is_none());
+
+        // One for a view that has been left does not replace one that fits.
+        live.sharpen(view(-300), window, still, t);
+        let elsewhere = visible(&view(-700), window, 4).unwrap();
+        let late = Message::Rendered(elsewhere, Some(image()), Duration::ZERO);
+        messages.send(late).unwrap();
+        assert!(!live.take(t));
+        assert!(live.picture(&view(-300), window, still).is_some());
+        live.sharpen(view(-700), window, still, t);
+        assert!(asked().is_some(), "asked for again");
+
+        // After a slow one, the view has to settle, even if it moved meanwhile.
+        messages.send(rendered(SETTLE * 2)).unwrap();
+        assert!(live.take(t));
+        live.sharpen(view(-500), window, still, t);
+        assert_eq!(asked(), None);
+        assert_eq!(live.deadline(), Some(t + SETTLE));
+        live.sharpen(view(-500), window, still, t + SETTLE);
+        assert!(asked().is_some());
     }
 }

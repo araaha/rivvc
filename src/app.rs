@@ -1168,7 +1168,8 @@ impl App {
                 };
                 // That of another image is stopped before drawing.
                 let live = self.live.as_ref();
-                let live = live.and_then(|l| l.picture(&picture.placement, (w, h)));
+                let size = (browser.image().width, browser.image().height);
+                let live = live.and_then(|l| l.picture(&picture.placement, (w, h), size));
                 let (image, levels, place) =
                     live.map_or_else(still, |(image, place)| (image, &[][..], place));
                 self.renderer.render(
